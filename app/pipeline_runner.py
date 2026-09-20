@@ -6028,6 +6028,39 @@ def _marketing_validation_error(bundle: dict, contract: dict[str, int] | None = 
     return "; ".join(problems)
 
 
+def _source_filename_copy_key(value: str) -> str:
+    """Normalize an imported TXT name for copy-avoidance comparisons."""
+    stem = unicodedata.normalize("NFKC", Path(str(value or "")).stem).casefold()
+    stem = re.sub(r"(?:[_\-\s]*(?:译文|翻译|翻訳|translation))+$", "", stem)
+    return "".join(char for char in stem if char.isalnum())
+
+
+def _source_filename_copy_error(value: str, source_name: str, enabled: bool) -> str:
+    """Return an error when visible copy repeats an imported filename.
+
+    Eight normalized characters is long enough to be recognisable Japanese
+    wording, but leaves short names and ordinary shared terms usable.
+    """
+    if not enabled:
+        return ""
+    source = _source_filename_copy_key(source_name)
+    candidate = _source_filename_copy_key(value)
+    if len(source) < 8 or not candidate:
+        return ""
+    if source in candidate:
+        return "title repeats imported source filename"
+    if any(source[index:index + 8] in candidate for index in range(len(source) - 7)):
+        return "title repeats a recognisable imported source filename fragment"
+    return ""
+
+
+def _marketing_source_filename(job_dir: Path) -> str:
+    status = _read_json(job_dir / "status.json", {})
+    if not isinstance(status, dict):
+        return ""
+    return str(status.get("source_name") or Path(str(status.get("source_path") or status.get("input") or "")).name)
+
+
 def _marketing_topic_error(bundle: dict, *source_values) -> str:
     """Reject category-crossed tags while there is still a chance to retry."""
     if not _is_three_kingdoms_material(*source_values):
@@ -6542,6 +6575,17 @@ def stage_metadata(
     route = _llm_route_settings()
     prompt = str(config.get("marketing_candidates_prompt", "") or "").strip()
     marketing_language = _configured_text_language(prompt)
+    source_filename = _marketing_source_filename(job_dir)
+    avoid_source_filename_copy = bool(config.get("marketing_avoid_source_filename_copy", True))
+    source_copy_instruction = ""
+    if avoid_source_filename_copy and _source_filename_copy_key(source_filename):
+        source_copy_instruction = (
+            "\n\n【導入ファイル名の転載禁止】導入TXTのファイル名は"
+            f"「{Path(source_filename).stem}」です。タイトル、あらすじ、タグ、"
+            "および表紙に使う文言へ、その名前または判別できる連続した語句を転載せず、"
+            "本文にある人物関係・事件・対立から別の表現を作ってください。"
+        )
+        prompt += source_copy_instruction
     short_script_prompt = str(config.get("short_video_script_prompt", "") or "").strip()
     short_script_language = _configured_text_language(short_script_prompt)
     if marketing_language == "zh":
@@ -6618,6 +6662,8 @@ def stage_metadata(
         "prebuild_short_script": prebuild_short_script,
         "short_script_max_chars": short_script_max_chars,
         "short_script_prompt": config.get("short_video_script_prompt", ""),
+        "avoid_source_filename_copy": avoid_source_filename_copy,
+        "source_filename": _source_filename_copy_key(source_filename),
     })
     candidates_path = job_dir / "marketing_candidates.json"
     cached = _read_json(candidates_path, {})
@@ -6629,6 +6675,7 @@ def stage_metadata(
             candidate["short_script"] = _clean_prebuilt_short_script(candidate.get("short_script", ""), short_script_max_chars)
             cached_marketing_error = (
                 _marketing_validation_error(candidate, rules)
+                or _source_filename_copy_error("\n".join(candidate.get("titles", [])), source_filename, avoid_source_filename_copy)
                 or _marketing_topic_error(candidate, novel.title, story_material)
                 or _marketing_title_style_error(candidate, marketing_language)
             )
@@ -6732,6 +6779,7 @@ def stage_metadata(
                         )
                         marketing_error = (
                             _marketing_validation_error(candidate, rules)
+                            or _source_filename_copy_error("\n".join(candidate.get("titles", [])), source_filename, avoid_source_filename_copy)
                             or _marketing_topic_error(candidate, novel.title, story_material)
                             or _marketing_title_style_error(candidate, marketing_language)
                         )
@@ -6761,6 +6809,7 @@ def stage_metadata(
         )
         fallback_error = (
             _marketing_validation_error(bundle, rules)
+            or _source_filename_copy_error("\n".join(bundle.get("titles", [])), source_filename, avoid_source_filename_copy)
             or _marketing_topic_error(bundle, novel.title, story_material)
             or _marketing_title_style_error(bundle, marketing_language)
         )
@@ -7244,8 +7293,17 @@ def _build_cover_prompt(
     segments: list[Segment],
     on_log: LogFn = _noop,
     metadata: dict | None = None,
+    job_dir: Path | None = None,
 ) -> str:
     bundle = _cover_marketing_bundle(novel, segments, metadata)
+    source_filename = _marketing_source_filename(job_dir) if job_dir else ""
+    avoid_source_filename_copy = bool(config.get("marketing_avoid_source_filename_copy", True))
+    source_copy_instruction = ""
+    if avoid_source_filename_copy and _source_filename_copy_key(source_filename):
+        source_copy_instruction = (
+            f' Never render the imported TXT filename "{Path(source_filename).stem}", '
+            "or any recognizable consecutive phrase from it, as Japanese poster text."
+        )
     title = str(bundle["titles"][0])
     excerpt = str(bundle["synopses"][0])
     series_badge = marketing_display_text(
@@ -7320,6 +7378,7 @@ def _build_cover_prompt(
             )
             request = (
                 "Choose one supported climax. Return one compact prompt only; never use the source title as poster copy.\n"
+                + source_copy_instruction + "\n"
                 f"Target cover format: {_cover_target_format()}.\n"
                 + (f'Prominent primary series identifier, exact text: "{series_badge}". Count this inside the total 5-7 editorial text groups and keep it clearly separate from the episode headline.\n' if series_badge else "")
                 + f"Candidates:{json.dumps(bundle, ensure_ascii=False, separators=(',', ':'))}\n"
@@ -7336,6 +7395,8 @@ def _build_cover_prompt(
             quality_error = _cover_planner_quality_error(prompt)
             if quality_error:
                 raise RuntimeError(f"incomplete cover planner output: {quality_error}")
+            if _source_filename_copy_error(prompt, source_filename, avoid_source_filename_copy):
+                raise RuntimeError("cover prompt repeats imported source filename")
             return _policy_safe_image_prompt(
                 _normalize_cover_prompt(
                     f"{prompt}. Render only the explicitly specified exact editorial text blocks, including any supplied series identifier; no other text or watermark."
@@ -7345,6 +7406,8 @@ def _build_cover_prompt(
             )
         except Exception as exc:
             on_log(f"  WARN cover prompt LLM failed: {exc}; use template prompt")
+    if _source_filename_copy_error(fallback, source_filename, avoid_source_filename_copy):
+        fallback = fallback.replace(title, excerpt)
     return _policy_safe_image_prompt(
         _normalize_cover_prompt(fallback),
         fallback_text=excerpt,
@@ -7749,7 +7812,7 @@ def stage_cover(
         return out_path
 
     on_log(f"[cover] Generate from generated title and story synopsis: {title}")
-    prompt = _build_cover_prompt(novel, segments, metadata=metadata, on_log=on_log)
+    prompt = _build_cover_prompt(novel, segments, metadata=metadata, on_log=on_log, job_dir=job_dir)
     prompt_token_error = _cover_prompt_internal_token_error(prompt)
     if prompt_token_error:
         raise RuntimeError(prompt_token_error)

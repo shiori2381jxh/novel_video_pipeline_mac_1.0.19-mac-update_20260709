@@ -2339,6 +2339,7 @@ class PipelineGUI:
         row("候选标签最多数量", "marketing_tag_max_count", "10")
         row("标题接口重试次数", "marketing_candidates_retry_attempts", "5")
         row("标题接口重试等待秒", "marketing_candidates_retry_delay_seconds", "60")
+        check("标题与封面避开导入文本文件名", "marketing_avoid_source_filename_copy")
         textrow("标题/概梗提示词（可编辑）", "marketing_candidates_prompt", str(config.get("marketing_candidates_prompt", "")), height=7)
         check("首次启动自动检测", "hardware_autotune_enabled")
         row("硬件检测摘要", "hardware_autotune_summary", "", width=48)

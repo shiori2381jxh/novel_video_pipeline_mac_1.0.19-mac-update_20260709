@@ -51,6 +51,15 @@ def test_config_migration_preserves_the_profile_marketing_prompt():
     }
 
 
+def test_config_migration_adds_source_filename_copy_switch():
+    data = dict(config_module.DEFAULT_SETTINGS)
+    data.pop("marketing_avoid_source_filename_copy", None)
+
+    config_module._apply_compat_migrations(data, {"settings_schema_version": 62})
+
+    assert data["marketing_avoid_source_filename_copy"] is True
+
+
 def test_marketing_candidates_follow_configured_counts_and_remove_inline_readings(monkeypatch):
     monkeypatch.setattr(pipeline_runner, "_marketing_contract", lambda: {
         "title_count": 2,
@@ -83,6 +92,24 @@ def test_marketing_validation_does_not_enforce_legacy_title_character_range(monk
         "synopses": ["概要"],
         "tags": ["#タグ"],
     }) == ""
+
+
+def test_source_filename_copy_rejects_exact_and_conspicuous_fragment():
+    source = "没落令息はクラスメイトの執着に救われる_译文.txt"
+
+    assert pipeline_runner._source_filename_copy_error(
+        "没落令息はクラスメイトの執着に救われる", source, True
+    )
+    assert pipeline_runner._source_filename_copy_error(
+        "クラスメイトの執着に救われる", source, True
+    )
+    assert not pipeline_runner._source_filename_copy_error(
+        "執着する同級生が救った秘密", source, True
+    )
+    assert not pipeline_runner._source_filename_copy_error("没落令息", source, True)
+    assert not pipeline_runner._source_filename_copy_error(
+        "没落令息はクラスメイトの執着に救われる", source, False
+    )
 
 
 def test_local_marketing_fallback_and_cover_bundle_use_the_configured_contract(monkeypatch):

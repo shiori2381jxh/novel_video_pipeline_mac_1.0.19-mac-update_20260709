@@ -30,7 +30,7 @@ DEFAULTS_DIR.mkdir(exist_ok=True)
 PRONUNCIATION_DICTIONARIES_DIR.mkdir(exist_ok=True)
 
 
-SETTINGS_SCHEMA_VERSION = 62
+SETTINGS_SCHEMA_VERSION = 63
 DEFAULT_YOUTUBE_TITLE_TEMPLATE = "{candidate_title}"
 DEFAULT_YOUTUBE_DESCRIPTION = ""
 RELEASE_REPOSITORY = "shiori2381jxh/novel_video_pipeline_mac_1.0.19-mac-update_20260709"
@@ -343,6 +343,7 @@ DEFAULT_SETTINGS: dict[str, Any] = {
     # for that transient route/model condition to clear.
     "marketing_candidates_retry_attempts": 5,
     "marketing_candidates_retry_delay_seconds": 60,
+    "marketing_avoid_source_filename_copy": True,
     "marketing_candidates_prompt": (
         "あなたは日本向けYouTube小説朗読・物語動画の編集者です。入力は作品の冒頭・中盤・終盤から抽出した"
         "事実ベースの資料です。全文を細かく要約せず、誰が誰に何をしたか、主要事件、人物関係、異常事態、"
@@ -1120,6 +1121,11 @@ def _apply_compat_migrations(data: dict[str, Any], saved: dict[str, Any] | None 
             "marketing_tag_max_count",
         ):
             data.setdefault(key, DEFAULT_SETTINGS[key])
+    if saved_version < 63:
+        data.setdefault(
+            "marketing_avoid_source_filename_copy",
+            DEFAULT_SETTINGS["marketing_avoid_source_filename_copy"],
+        )
     rules = marketing_contract(data)
     data.update({
         "marketing_title_count": rules["title_count"],
