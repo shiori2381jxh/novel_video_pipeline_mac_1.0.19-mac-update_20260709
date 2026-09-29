@@ -1972,7 +1972,9 @@ class PipelineGUI:
             "llm_relay_station", "short_relay_station", "image_relay_station",
             "character_reference_relay_station", "scene_reference_relay_station", "cover_relay_station",
         ):
-            self.vars[key].trace_add("write", lambda *_args: self._refresh_api_route_summary())
+            variable = self.vars.get(key)
+            if variable is not None:
+                variable.trace_add("write", lambda *_args: self._refresh_api_route_summary())
         self._refresh_api_route_summary()
 
         subheading("批量与上传")
@@ -2264,6 +2266,9 @@ class PipelineGUI:
 
         subheading("模式二 · Short文案")
         relay_station_combo("Short文案 API账户（可选）", "short_relay_station")
+        self.vars["short_relay_station"].trace_add(
+            "write", lambda *_args: self._refresh_api_route_summary()
+        )
         check("标题阶段预生成Short文案", "short_video_prebuild_script_enabled")
         row("Short文案最大字数", "short_video_script_max_chars", "350")
         ttk.Label(
