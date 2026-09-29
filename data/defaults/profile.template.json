@@ -14,6 +14,7 @@
   "ai_api_image_height": 1008,
   "relay_station_count": 1,
   "llm_relay_station": 0,
+  "short_relay_station": 0,
   "image_relay_station": 0,
   "tts_relay_station": 0,
   "pronunciation_dictionary_relay_station": 0,

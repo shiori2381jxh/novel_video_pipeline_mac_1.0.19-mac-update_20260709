@@ -30,7 +30,7 @@ DEFAULTS_DIR.mkdir(exist_ok=True)
 PRONUNCIATION_DICTIONARIES_DIR.mkdir(exist_ok=True)
 
 
-SETTINGS_SCHEMA_VERSION = 63
+SETTINGS_SCHEMA_VERSION = 64
 DEFAULT_YOUTUBE_TITLE_TEMPLATE = "{candidate_title}"
 DEFAULT_YOUTUBE_DESCRIPTION = ""
 RELEASE_REPOSITORY = "shiori2381jxh/novel_video_pipeline_mac_1.0.19-mac-update_20260709"
@@ -189,6 +189,7 @@ DEFAULT_SETTINGS: dict[str, Any] = {
         )
     },
     "llm_relay_station": 0,
+    "short_relay_station": 0,
     "image_relay_station": 0,
     "tts_relay_station": 0,
     "pronunciation_dictionary_relay_station": 0,
@@ -1299,6 +1300,8 @@ def _apply_compat_migrations(data: dict[str, Any], saved: dict[str, Any] | None 
             "scene_reference_relay_station",
         ):
             data.setdefault(key, DEFAULT_SETTINGS[key])
+    if saved_version < 64:
+        data.setdefault("short_relay_station", DEFAULT_SETTINGS["short_relay_station"])
     if saved_version < 52:
         # Existing relay endpoints become named API accounts.  Seed their
         # per-account models from the previous route-level values so old

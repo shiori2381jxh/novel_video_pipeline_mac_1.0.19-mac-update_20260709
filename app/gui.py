@@ -1969,8 +1969,8 @@ class PipelineGUI:
         self._api_route_summary_var = tk.StringVar()
         ttk.Label(route_summary, textvariable=self._api_route_summary_var, justify=tk.LEFT, wraplength=510).pack(anchor=tk.W)
         for key in (
-            "llm_relay_station", "image_relay_station", "character_reference_relay_station",
-            "scene_reference_relay_station", "cover_relay_station",
+            "llm_relay_station", "short_relay_station", "image_relay_station",
+            "character_reference_relay_station", "scene_reference_relay_station", "cover_relay_station",
         ):
             self.vars[key].trace_add("write", lambda *_args: self._refresh_api_route_summary())
         self._refresh_api_route_summary()
@@ -2263,6 +2263,7 @@ class PipelineGUI:
         ).pack(anchor=tk.W, pady=(3, 9))
 
         subheading("模式二 · Short文案")
+        relay_station_combo("Short文案 API账户（可选）", "short_relay_station")
         check("标题阶段预生成Short文案", "short_video_prebuild_script_enabled")
         row("Short文案最大字数", "short_video_script_max_chars", "350")
         ttk.Label(
@@ -2482,7 +2483,7 @@ class PipelineGUI:
             "short_video_image_count", "short_video_image_width", "short_video_image_height",
             "short_video_subtitle_size", "short_video_subtitle_margin_v",
             "short_video_subtitle_chars_per_line", "short_video_subtitle_max_lines",
-            "relay_station_count", "llm_relay_station", "image_relay_station",
+            "relay_station_count", "llm_relay_station", "short_relay_station", "image_relay_station",
             "tts_relay_station", "pronunciation_dictionary_relay_station",
             "cover_relay_station", "character_reference_relay_station", "scene_reference_relay_station",
         }
@@ -2747,12 +2748,14 @@ class PipelineGUI:
         if var is None:
             return
         text = self._api_account_label("llm_relay_station")
+        short = self._api_account_label("short_relay_station", inherit=f"继承文本账户（{text}）")
         images = self._api_account_label("image_relay_station")
         character = self._api_account_label("character_reference_relay_station", inherit=f"继承视频配图（{images}）")
         reference = self._api_account_label("scene_reference_relay_station", inherit=f"继承视频配图（{images}）")
         cover = self._api_account_label("cover_relay_station", inherit=f"继承视频配图（{images}）")
         var.set(
             f"文本：{text}（洗稿、标题、分镜、所有生图提示词、封面提示词）\n"
+            f"Short文案：{short}\n"
             f"视频配图：{images}\n"
             f"人设参考图：{character}　剧情参考图：{reference}\n"
             f"封面提示词：{text}　封面实际成图：{cover}"
@@ -2768,7 +2771,7 @@ class PipelineGUI:
         enabled_count = max(1, min(6, enabled_count))
         choices = self._relay_account_choices(enabled_count)
         for key in (
-            "llm_relay_station", "image_relay_station", "tts_relay_station",
+            "llm_relay_station", "short_relay_station", "image_relay_station", "tts_relay_station",
             "pronunciation_dictionary_relay_station", "cover_relay_station",
             "character_reference_relay_station", "scene_reference_relay_station",
         ):

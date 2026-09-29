@@ -238,6 +238,35 @@ def test_text_route_uses_the_default_account_when_no_text_account_is_selected(mo
     }
 
 
+def test_short_text_route_uses_its_selected_account(monkeypatch):
+    values = {
+        "ai_api_enabled": True,
+        "ai_api_base_url": "https://default.example/v1",
+        "ai_api_key": "default-key",
+        "ai_api_text_model": "default-model",
+        "relay_station_count": 1,
+        "llm_relay_station": 0,
+        "short_relay_station": 1,
+        "relay_station_1_base_url": "https://api.quickrouter.ai/v1",
+        "relay_station_1_api_key": "short-key",
+        "relay_station_1_text_model": "short-model",
+    }
+    monkeypatch.setattr(pipeline_runner.config, "get", lambda key, default=None: values.get(key, default))
+    monkeypatch.setattr(pipeline_runner.config, "llm_provider", "openai")
+    monkeypatch.setattr(pipeline_runner.config, "llm_base_url", "https://legacy.example/v1")
+    monkeypatch.setattr(pipeline_runner.config, "llm_api_key", "legacy-key")
+    monkeypatch.setattr(pipeline_runner.config, "llm_model", "legacy-model")
+
+    route = pipeline_runner._short_llm_route_settings()
+
+    assert route == {
+        "provider": "openai",
+        "base_url": "https://api.quickrouter.ai/v1",
+        "api_key": "short-key",
+        "model": "short-model",
+    }
+
+
 def test_marketing_regeneration_message_and_gui_integer_fields_follow_contract():
     message = PipelineGUI._marketing_regeneration_message({
         "title_count": 2,

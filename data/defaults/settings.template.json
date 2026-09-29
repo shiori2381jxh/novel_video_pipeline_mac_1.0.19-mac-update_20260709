@@ -23,6 +23,7 @@
   "ai_api_image_width": 1792,
   "ai_api_image_height": 1008,
   "relay_station_count": 1,
+  "short_relay_station": 0,
   "relay_station_1_name": "",
   "relay_station_1_base_url": "",
   "relay_station_1_text_model": "",
