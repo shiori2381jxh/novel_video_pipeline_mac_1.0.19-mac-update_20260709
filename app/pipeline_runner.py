@@ -8561,7 +8561,7 @@ def _generate_short_script(novel: Novel, segments: list[Segment], short_dir: Pat
     last_error = ""
     for attempt in range(1, 3):
         with external_api_slot(action="Short script"):
-            raw = llm.complete(llm.system_prompt, request, max_tokens=1200, temperature=0.35)
+            raw = llm.complete(llm.system_prompt, request, max_tokens=2400, temperature=0.35)
         script = str(raw or "").strip()
         script = re.sub(r"^```(?:text|markdown)?\s*", "", script, flags=re.I)
         script = re.sub(r"\s*```$", "", script)

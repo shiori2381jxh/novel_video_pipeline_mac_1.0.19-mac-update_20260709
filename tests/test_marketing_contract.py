@@ -7,6 +7,29 @@ from app.gui import PipelineGUI
 from app.scrapers.base import Novel, NovelChapter
 
 
+def test_short_script_requests_2400_output_tokens(monkeypatch, tmp_path):
+    class FakeShortLLM:
+        system_prompt = "short copy"
+        max_tokens = None
+
+        def complete(self, _system, _request, **kwargs):
+            self.max_tokens = kwargs["max_tokens"]
+            return "これは物語の秘密を追うための十分に長い自然な日本語のShort文案です。最後に大きな真相が待っています。"
+
+    llm = FakeShortLLM()
+    monkeypatch.setattr(pipeline_runner, "_short_llm", lambda: llm)
+    monkeypatch.setattr(pipeline_runner, "_short_script_length_bounds", lambda *_args: (1, 400))
+    short_dir = tmp_path / "shorts"
+    short_dir.mkdir()
+    novel = Novel(site="text", novel_id="short", title="物語", author="", description="", chapters=[])
+
+    pipeline_runner._generate_short_script(
+        novel, [pipeline_runner.Segment(index=0, text="物語が始まる。")], short_dir, lambda _message: None
+    )
+
+    assert llm.max_tokens == 2400
+
+
 def test_marketing_display_text_removes_inline_readings_without_changing_tts_behavior():
     source = "蒼真（そうま）は朝陽（あさひ）を見た。"
 
