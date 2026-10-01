@@ -184,3 +184,15 @@ def test_scheduled_short_override_remains_exact_single_title(upload_stage):
     run(upload_title_override="已发布主片标题 #原标签", upload_result_filename="short_upload_result.json")
     assert calls[0]["title"] == "已发布主片标题 #原标签"
     assert not calls[0].get("ab_test_titles")
+
+
+def test_short_override_accepts_metadata_used_by_enabled_main_ab_test(upload_stage):
+    run, calls, settings, metadata, _profile, job_dir = upload_stage
+    settings["marketing_title_count"] = 5
+    metadata["titles"].append("四")
+    run()
+    main_title = calls[0]["title"]
+    run(upload_title_override=main_title, upload_result_filename="short_upload_result.json")
+    assert calls[1]["title"] == "模板 一 #标签"
+    assert not calls[1].get("ab_test_titles")
+    assert json.loads((job_dir / "short_upload_result.json").read_text(encoding="utf-8"))["title"] == main_title

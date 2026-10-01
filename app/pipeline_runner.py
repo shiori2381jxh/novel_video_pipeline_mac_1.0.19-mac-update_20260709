@@ -9210,15 +9210,18 @@ def stage_upload(
         on_log("  WARN only browser upload is wired in this build")
         return ""
     metadata = metadata or {}
+    ab_test_requested = bool(config.get("youtube_ab_test_enabled", False))
     # A Short reuses its main video's exact title rather than title testing.
-    ab_test_enabled = bool(config.get("youtube_ab_test_enabled", False)) and not upload_title_override.strip()
+    ab_test_enabled = ab_test_requested and not upload_title_override.strip()
     # Short uploads share the browser flow with the main video, but must not
     # replace the main video's receipt.  Keep the filename local to this job.
     receipt_path = job_dir / Path(str(upload_result_filename or "upload_result.json")).name
     marketing_block_reason = _marketing_upload_block_reason(metadata, job_dir)
     if marketing_block_reason:
         raise RuntimeError(marketing_block_reason)
-    if not ab_test_enabled and metadata.get("titles") and not _metadata_has_valid_marketing_titles(metadata):
+    # The Short inherits metadata accepted by its A/B main upload; its exact
+    # title override must not reintroduce the configured candidate-count check.
+    if not ab_test_requested and metadata.get("titles") and not _metadata_has_valid_marketing_titles(metadata):
         raise RuntimeError(_marketing_title_upload_error(metadata))
     clean_title = str(metadata.get("clean_title") or _clean_display_title(title))
     context = {
