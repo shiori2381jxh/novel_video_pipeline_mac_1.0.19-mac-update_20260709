@@ -24,3 +24,8 @@ def test_schedule_choice_carries_ab_test_enabled():
     assert gui.make_schedule_choice(selected)[-1] is True
     selected["ab_test_enabled"] = False
     assert gui.make_schedule_choice(selected)[-1] is False
+
+
+def test_enabled_ab_test_confirmation_names_title_and_three_candidates():
+    assert gui.ab_test_confirmation_line(True) == "标题 A/B 测试：开启（提交 3 个候选标题）\n"
+    assert gui.ab_test_confirmation_line(False) == ""

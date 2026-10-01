@@ -564,6 +564,10 @@ def _datetime_from_numeric_parts(year: str, month: str, day: str, hour: str, min
         raise ValueError("日期或时间不存在，请检查年、月、日、时、分。") from exc
 
 
+def ab_test_confirmation_line(enabled: bool) -> str:
+    return "标题 A/B 测试：开启（提交 3 个候选标题）\n" if enabled else ""
+
+
 def make_schedule_choice(result: dict[str, object]) -> tuple[list[datetime], str, str, str, list[str], str, bool, int, bool] | None:
     values = result.get("values")
     configuration_name = result.get("configuration_name")
@@ -6372,7 +6376,7 @@ class PipelineGUI:
                     f"   Short → {main_target + timedelta(minutes=short_offset_minutes):%Y-%m-%d %H:%M}"
                 )
         preview = "\n".join(preview_lines)
-        ab_test_line = "A/B 测试：开启\n" if ab_test_enabled else ""
+        ab_test_line = ab_test_confirmation_line(ab_test_enabled)
         if not messagebox.askyesno(
             "确认油管内定时发布",
             f"使用配置：{selected_configuration_name}\n频道方案：{profile_name}\n"
