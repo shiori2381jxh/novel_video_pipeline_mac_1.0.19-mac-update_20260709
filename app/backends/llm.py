@@ -7,6 +7,14 @@ from app.utils.http import http_post
 from app.utils.secrets import clean_api_key, redact_secret_text
 
 
+def _openai_compat_response_text(response) -> str:
+    """Return a relay response body for diagnostics without masking errors."""
+    try:
+        return str(response.text or "") if response is not None else ""
+    except Exception:
+        return ""
+
+
 class LLMBackend:
     def __init__(
         self,
@@ -68,11 +76,25 @@ class LLMBackend:
             "temperature": self.temperature if temperature is None else float(temperature),
             "max_tokens": self.max_tokens if max_tokens is None else int(max_tokens),
         }
+        r = None
         try:
             r = http_post(url, json=payload, headers=headers, timeout=self.timeout)
+            error_detail = _openai_compat_response_text(r)
+            if (
+                r.status_code == 400
+                and "max_tokens" in error_detail
+                and "max_completion_tokens" in error_detail
+            ):
+                retry_payload = dict(payload)
+                retry_payload["max_completion_tokens"] = retry_payload.pop("max_tokens")
+                r = http_post(url, json=retry_payload, headers=headers, timeout=self.timeout)
             r.raise_for_status()
         except Exception as exc:
-            raise RuntimeError(redact_secret_text(exc)) from exc
+            detail = _openai_compat_response_text(r)
+            message = str(exc)
+            if detail and detail not in message:
+                message = f"{message}\nProvider response: {detail}"
+            raise RuntimeError(redact_secret_text(message)) from exc
         data = r.json()
         choice = data["choices"][0]
         message = choice["message"]

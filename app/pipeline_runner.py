@@ -6212,6 +6212,11 @@ def _metadata_has_valid_marketing_titles(metadata: dict | None) -> bool:
     )
 
 
+def _marketing_cache_has_generation_failure(cached: dict | None) -> bool:
+    """Failed AI output must never become a valid cache on a later cover pass."""
+    return bool(str((cached or {}).get("validation_warning") or "").strip())
+
+
 def _marketing_title_upload_error(metadata: dict | None) -> str:
     """Explain the upload-only title checks without blaming valid copy."""
     data = metadata if isinstance(metadata, dict) else {}
@@ -6224,6 +6229,16 @@ def _marketing_title_upload_error(metadata: dict | None) -> str:
     if any(_contains_marketing_source_wrapper(title) for title in titles):
         return "标题候选含有“标题：”“简介：”或“local text input”等内部任务文字，已阻止上传。"
     return "标题候选无效，已阻止上传。"
+
+
+def _marketing_upload_block_reason(metadata: dict | None, job_dir: Path) -> str:
+    """Prevent fallback marketing copy from reaching a public upload."""
+    data = metadata if isinstance(metadata, dict) else {}
+    cached = _read_json(job_dir / "marketing_candidates.json", {})
+    warning = str(cached.get("validation_warning") or "").strip() if isinstance(cached, dict) else ""
+    if data.get("marketing_generation_failed") or warning:
+        return "标题接口生成失败，已跳过上传。请先使用“重新生成标题概梗”，成功后再生成封面或上传。"
+    return ""
 
 
 def _series_marketing_label(job_dir: Path, short_name: str = "") -> str:
@@ -6686,7 +6701,11 @@ def stage_metadata(
     candidates_path = job_dir / "marketing_candidates.json"
     cached = _read_json(candidates_path, {})
     bundle = {}
-    if isinstance(cached, dict) and cached.get("input_hash") == input_hash:
+    if (
+        isinstance(cached, dict)
+        and cached.get("input_hash") == input_hash
+        and not _marketing_cache_has_generation_failure(cached)
+    ):
         try:
             candidate = _parse_marketing_candidates(cached)
             candidate = _normalize_marketing_candidates(candidate)
@@ -6883,6 +6902,7 @@ def stage_metadata(
         "author": novel.author,
         "tags": str(config.youtube_tags or ""),
         "short_script": str(bundle.get("short_script") or ""),
+        "marketing_generation_failed": bool(validation_error and ai_episode_title_enabled),
     }
     if prebuild_short_script and metadata["short_script"]:
         short_dir = job_dir / "shorts"
@@ -9122,6 +9142,9 @@ def stage_upload(
     # Short uploads share the browser flow with the main video, but must not
     # replace the main video's receipt.  Keep the filename local to this job.
     receipt_path = job_dir / Path(str(upload_result_filename or "upload_result.json")).name
+    marketing_block_reason = _marketing_upload_block_reason(metadata, job_dir)
+    if marketing_block_reason:
+        raise RuntimeError(marketing_block_reason)
     if metadata.get("titles") and not _metadata_has_valid_marketing_titles(metadata):
         raise RuntimeError(_marketing_title_upload_error(metadata))
     clean_title = str(metadata.get("clean_title") or _clean_display_title(title))
@@ -10031,6 +10054,9 @@ def run_full(
             saved_cover = job_dir / "cover" / "cover.jpg"
             cover = saved_cover if saved_cover.exists() else None
             log("  full TTS redo: reuse existing scene images and cover; skip all image API calls")
+        elif metadata.get("marketing_generation_failed"):
+            cover = None
+            log("  WARN 标题接口生成失败：跳过封面，待重新生成标题概梗后再制作封面")
         else:
             cover = timed("7_cover", stage_cover, novel, segments, job_dir, metadata=metadata, on_log=log)
         progress("compose", 0.90, title=novel.title, cover=str(cover or ""))
