@@ -641,6 +641,7 @@ DEFAULT_SETTINGS: dict[str, Any] = {
     "youtube_schedule_time": "18:00",
     "youtube_schedule_timezone": "Asia/Tokyo",
     "youtube_publish_mode": "immediate",
+    "youtube_ab_test_enabled": False,
     "script_schedule_first_date": "",
     "script_schedule_time": "18:00",
     "script_schedule_interval_hours": 24,
