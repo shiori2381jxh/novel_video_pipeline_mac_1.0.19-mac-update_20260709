@@ -7013,6 +7013,77 @@ def _append_generated_tags_to_upload_title(text: str, generated_tags, max_chars:
     return title
 
 
+def _prepare_upload_title(
+    candidate_title: str,
+    title_template: str,
+    profile_context: dict,
+    title_limit: int,
+    generated_tags,
+    series_title: str,
+    series_episode: str,
+    episode_label: str,
+    series_prefix: str,
+) -> str:
+    """Apply the same channel template, series prefix, and tags to one title."""
+    upload_title = _limit_upload_title(
+        _format_template(title_template, profile_context, fallback=candidate_title),
+        title_limit,
+    ) or candidate_title
+    if series_title and series_episode:
+        prefix = f"{series_title}｜{episode_label}｜" if episode_label else f"{series_title}｜"
+    else:
+        prefix = series_prefix
+    if prefix and not upload_title.startswith(prefix):
+        upload_title = _limit_upload_title(prefix + upload_title, title_limit) or prefix.rstrip("｜")
+    return _append_generated_tags_to_upload_title(upload_title, generated_tags, title_limit)
+
+
+def _prepare_upload_ab_test_titles(
+    metadata: dict,
+    title_template: str,
+    profile_context: dict,
+    title_limit: int,
+    generated_tags,
+    series_title: str,
+    series_episode: str,
+    episode_label: str,
+    series_prefix: str,
+) -> list[str]:
+    """Prepare exactly three distinct final titles, or stop before uploading."""
+    candidates = metadata.get("titles")
+    if not isinstance(candidates, list) or len(candidates) < 3:
+        raise RuntimeError("标题 A/B 测试需要至少 3 个候选标题。")
+    titles = []
+    for raw in candidates[:3]:
+        if not isinstance(raw, str):
+            raise RuntimeError("标题 A/B 测试的 3 个候选标题必须为非空文本。")
+        candidate = marketing_display_text(_strip_series_part_prefix(raw)).strip()
+        if not candidate:
+            raise RuntimeError("标题 A/B 测试的 3 个候选标题不能为空。")
+        if _contains_marketing_source_wrapper(candidate):
+            raise RuntimeError("标题 A/B 测试候选含有内部任务文字，已阻止上传。")
+        if series_title and series_episode:
+            prefix = f"{series_title}｜{episode_label}" if episode_label else series_title
+            candidate = f"{prefix}｜{candidate}"
+        elif series_prefix:
+            if metadata.get("series_upload_include_ai_title") is False:
+                candidate = str(metadata.get("series_display_title") or series_prefix).strip()
+            elif not candidate.startswith(series_prefix):
+                candidate = f"{series_prefix}{candidate}"
+        context = dict(profile_context)
+        context["candidate_title"] = candidate
+        context["short_title"] = candidate
+        titles.append(_prepare_upload_title(
+            candidate, title_template, context, title_limit, generated_tags,
+            series_title, series_episode, episode_label, series_prefix,
+        ))
+    if any(not title.strip() for title in titles):
+        raise RuntimeError("标题 A/B 测试处理后的 3 个标题不能为空。")
+    if len(set(titles)) != 3:
+        raise RuntimeError("标题 A/B 测试处理后的 3 个标题重复，请调整候选标题或频道模板。")
+    return titles
+
+
 def _persistent_upload_candidate(
     job_dir: Path,
     profile: dict,
@@ -9139,13 +9210,15 @@ def stage_upload(
         on_log("  WARN only browser upload is wired in this build")
         return ""
     metadata = metadata or {}
+    # A Short reuses its main video's exact title rather than title testing.
+    ab_test_enabled = bool(config.get("youtube_ab_test_enabled", False)) and not upload_title_override.strip()
     # Short uploads share the browser flow with the main video, but must not
     # replace the main video's receipt.  Keep the filename local to this job.
     receipt_path = job_dir / Path(str(upload_result_filename or "upload_result.json")).name
     marketing_block_reason = _marketing_upload_block_reason(metadata, job_dir)
     if marketing_block_reason:
         raise RuntimeError(marketing_block_reason)
-    if metadata.get("titles") and not _metadata_has_valid_marketing_titles(metadata):
+    if not ab_test_enabled and metadata.get("titles") and not _metadata_has_valid_marketing_titles(metadata):
         raise RuntimeError(_marketing_title_upload_error(metadata))
     clean_title = str(metadata.get("clean_title") or _clean_display_title(title))
     context = {
@@ -9209,10 +9282,14 @@ def stage_upload(
                 profile.get("ad_suitability_template") or config.get("browser_ad_suitability_template", "") or ""
             )
             title_limit = int(config.get("youtube_title_max_chars", 100) or 100)
-            selected_candidate = _persistent_upload_candidate(job_dir, profile, metadata)
+            selected_candidate = None if ab_test_enabled else _persistent_upload_candidate(job_dir, profile, metadata)
             profile_context = dict(context)
             if selected_candidate:
                 chosen_title = str(selected_candidate.get("candidate_title") or "").strip()
+                profile_context["candidate_title"] = chosen_title
+                profile_context["short_title"] = chosen_title
+            elif ab_test_enabled and isinstance(metadata.get("titles"), list) and metadata["titles"]:
+                chosen_title = marketing_display_text(_strip_series_part_prefix(metadata["titles"][0])).strip()
                 profile_context["candidate_title"] = chosen_title
                 profile_context["short_title"] = chosen_title
             selected_synopsis = _persistent_upload_synopsis(job_dir, profile, metadata)
@@ -9222,6 +9299,8 @@ def stage_upload(
             series_episode = str(profile.get("series_episode") or "").strip()
             series_total = str(profile.get("series_total") or "").strip()
             series_format = str(profile.get("series_format") or "第{episode}话").strip()
+            episode_label = ""
+            series_prefix = ""
             if series_title and series_episode:
                 try:
                     episode_label = series_format.format(episode=series_episode, total=series_total)
@@ -9240,6 +9319,7 @@ def stage_upload(
                 # normal titles.  Keep the series/part prefix even when the
                 # channel has no manually configured series profile.
                 auto_prefix = str(metadata.get("series_upload_prefix") or "").strip()
+                series_prefix = auto_prefix
                 profile_context["series_title"] = str(metadata.get("series_short_title") or "")
                 profile_context["series_label"] = str(metadata.get("series_part_label") or "")
                 selected = _strip_series_part_prefix(str(profile_context.get("candidate_title") or clean_title))
@@ -9250,33 +9330,28 @@ def stage_upload(
                 else:
                     profile_context["candidate_title"] = selected if selected.startswith(auto_prefix) else f"{auto_prefix}{selected}"
                 profile_context["short_title"] = profile_context["candidate_title"]
-            fallback_title = str(profile_context.get("candidate_title") or clean_title)
-            upload_title = _limit_upload_title(
-                _format_template(title_template, profile_context, fallback=fallback_title),
-                title_limit,
-            ) or fallback_title
-            if series_title and series_episode:
-                # 无论频道模板使用哪个标题变量，系列前缀都必须稳定保留。
-                prefix = f"{series_title}｜{episode_label}｜" if episode_label else f"{series_title}｜"
-                if not upload_title.startswith(prefix):
-                    upload_title = _limit_upload_title(prefix + upload_title, title_limit) or prefix.rstrip("｜")
-            elif series_animation_enabled_for_job(job_dir) and str(metadata.get("series_upload_prefix") or "").strip():
-                prefix = str(metadata.get("series_upload_prefix") or "").strip()
-                if not upload_title.startswith(prefix):
-                    upload_title = _limit_upload_title(prefix + upload_title, title_limit) or prefix.rstrip("｜")
-            upload_title = _append_generated_tags_to_upload_title(
-                upload_title,
-                _safe_generated_tags_for_upload(
-                    metadata.get("generated_tags") or metadata.get("generated_tag_line") or [],
-                    title,
-                    job_dir.name,
-                    metadata.get("clean_title"),
-                    metadata.get("short_title"),
-                    metadata.get("intro"),
-                    metadata.get("story_brief"),
-                ),
-                title_limit,
+            generated_tags = _safe_generated_tags_for_upload(
+                metadata.get("generated_tags") or metadata.get("generated_tag_line") or [],
+                title,
+                job_dir.name,
+                metadata.get("clean_title"),
+                metadata.get("short_title"),
+                metadata.get("intro"),
+                metadata.get("story_brief"),
             )
+            ab_test_titles = None
+            if ab_test_enabled:
+                ab_test_titles = _prepare_upload_ab_test_titles(
+                    metadata, title_template, profile_context, title_limit, generated_tags,
+                    series_title, series_episode, episode_label, series_prefix,
+                )
+                upload_title = ab_test_titles[0]
+            else:
+                upload_title = _prepare_upload_title(
+                    str(profile_context.get("candidate_title") or clean_title),
+                    title_template, profile_context, title_limit, generated_tags,
+                    series_title, series_episode, episode_label, series_prefix,
+                )
             # A scheduled Short intentionally carries the already-published
             # main video's exact title, including its chosen candidate/tags.
             if upload_title_override.strip():
@@ -9314,6 +9389,7 @@ def stage_upload(
                 cover_path=cover if cover and cover.exists() else None,
                 flow=flow,
                 upload_policy=upload_policy,
+                ab_test_titles=ab_test_titles,
                 ad_interval=ad_interval,
                 ad_start=ad_start,
                 chrome_profile=chrome_profile,
