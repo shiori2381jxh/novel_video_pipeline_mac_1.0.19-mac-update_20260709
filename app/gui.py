@@ -581,6 +581,7 @@ class PipelineGUI:
         self._script_upload_running = False
         self._script_publish_paused = False
         self._active_browser_upload_jobs: dict[str, browser_upload._Job] = {}
+        self._upload_stop_generation = 0
         self._image_failure_prompted: set[str] = set()
         # The task view is polled while a pipeline runs.  Keep a lightweight
         # filesystem fingerprint so an idle poll does not repeatedly parse
@@ -1221,6 +1222,7 @@ class PipelineGUI:
         ttk.Button(action_bar, text="启动", command=self._start_jobs, style="Primary.TButton").pack(side=tk.LEFT, padx=(0, 6))
         ttk.Button(action_bar, text="清空已结束任务", command=self._delete_finished_jobs).pack(side=tk.LEFT)
         ttk.Button(action_bar, text="停止", command=self._stop_jobs).pack(side=tk.LEFT, padx=(6, 0))
+        ttk.Button(action_bar, text="停止上传", command=self._stop_all_uploads).pack(side=tk.LEFT, padx=(6, 0))
 
         cols = ("job_id", "stage", "short", "progress", "worker", "audio", "dictionary", "title", "video", "scheduled_at", "youtube")
         tree_box = ttk.Frame(queue_pane)
@@ -6408,7 +6410,10 @@ class PipelineGUI:
 
         def worker():
             errors = []
+            upload_generation = self._upload_stop_generation
             for job_id, target in zip(ids, scheduled_rows):
+                if self._upload_batch_should_stop(upload_generation):
+                    break
                 main_done = not publish_main
                 short_done = not publish_short
                 try:
@@ -6426,7 +6431,7 @@ class PipelineGUI:
                                 browser_upload_job=upload_job,
                             )
                             if upload_job.is_cancelled():
-                                raise RuntimeError("用户停止了一切任务")
+                                raise RuntimeError("用户停止了上传")
                             pr.write_status(
                                 pr.job_dir_for(job_id),
                                 publish_schedule_state="scheduled",
@@ -6454,7 +6459,7 @@ class PipelineGUI:
                                 browser_upload_job=short_job,
                             )
                             if short_job.is_cancelled():
-                                raise RuntimeError("用户停止了一切任务")
+                                raise RuntimeError("用户停止了上传")
                             pr.write_status(
                                 pr.job_dir_for(job_id), short_schedule_state="scheduled",
                                 short_schedule_url=short_url, short_upload_error="",
@@ -6472,6 +6477,8 @@ class PipelineGUI:
                         updates["short_upload_error"] = str(exc)
                     pr.write_status(pr.job_dir_for(job_id), **updates)
                     errors.append(f"{job_id}: {exc}")
+                if self._upload_batch_should_stop(upload_generation):
+                    break
             self.root.after(0, lambda: self._finish_combined_schedule(ids, errors, publish_main, publish_short))
 
         threading.Thread(target=worker, daemon=True).start()
@@ -6556,7 +6563,10 @@ class PipelineGUI:
 
         def worker():
             errors = []
+            upload_generation = self._upload_stop_generation
             for job_id, target, profile_name, configuration_name, main_title in entries:
+                if self._upload_batch_should_stop(upload_generation):
+                    break
                 upload_job = browser_upload._Job()
                 self._active_browser_upload_jobs[f"short:{job_id}"] = upload_job
                 try:
@@ -6571,6 +6581,8 @@ class PipelineGUI:
                         schedule_timezone_override=timezone_text,
                         browser_upload_job=upload_job,
                     )
+                    if upload_job.is_cancelled():
+                        raise RuntimeError("用户停止了上传")
                     pr.write_status(pr.job_dir_for(job_id), short_scheduled_at=target.strftime("%Y-%m-%dT%H:%M"))
                 except Exception as exc:
                     pr.write_status(pr.job_dir_for(job_id), short_upload_error=str(exc))
@@ -6578,6 +6590,8 @@ class PipelineGUI:
                 finally:
                     if self._active_browser_upload_jobs.get(f"short:{job_id}") is upload_job:
                         self._active_browser_upload_jobs.pop(f"short:{job_id}", None)
+                if self._upload_batch_should_stop(upload_generation):
+                    break
             self.root.after(0, lambda: self._finish_short_schedule(entries, errors))
 
         threading.Thread(target=worker, daemon=True).start()
@@ -6707,7 +6721,10 @@ class PipelineGUI:
 
         def worker():
             errors = []
+            upload_generation = self._upload_stop_generation
             for job_id in ids:
+                if self._upload_batch_should_stop(upload_generation):
+                    break
                 upload_job = browser_upload._Job()
                 self._active_browser_upload_jobs[job_id] = upload_job
                 try:
@@ -6718,12 +6735,14 @@ class PipelineGUI:
                         browser_upload_job=upload_job,
                     )
                     if upload_job.is_cancelled():
-                        raise RuntimeError("用户停止了一切任务")
+                        raise RuntimeError("用户停止了上传")
                 except Exception as exc:
                     errors.append(f"{job_id}: {exc}")
                 finally:
                     if self._active_browser_upload_jobs.get(job_id) is upload_job:
                         self._active_browser_upload_jobs.pop(job_id, None)
+                if self._upload_batch_should_stop(upload_generation):
+                    break
             self.root.after(0, lambda: self._finish_manual_upload(ids, errors, scheduled=schedule_enabled))
 
         threading.Thread(target=worker, daemon=True).start()
@@ -7357,6 +7376,52 @@ class PipelineGUI:
             self._stop_selected_jobs()
         else:
             self._stop_all_jobs()
+
+    def _upload_batch_should_stop(self, upload_generation: int) -> bool:
+        return upload_generation != self._upload_stop_generation
+
+    def _stop_all_uploads(self):
+        """Stop uploads without interrupting TTS, images, composition, or other production work."""
+        pipeline_uploads = []
+        for row in pr.list_jobs(limit=10000):
+            job_id = str(row.get("job_id") or "")
+            if not job_id:
+                continue
+            status = pr.load_status(job_id)
+            if status.get("worker_alive") and status.get("stage") == "upload":
+                pipeline_uploads.append(job_id)
+
+        browser_uploads = list(self._active_browser_upload_jobs.values())
+        if not pipeline_uploads and not browser_uploads and not self._script_upload_running:
+            messagebox.showinfo("无需停止", "当前没有正在执行的上传任务。")
+            return
+
+        total = len(pipeline_uploads) + len(browser_uploads)
+        detail = f"将停止当前全部上传任务（共 {total} 个）"
+        if self._script_upload_running:
+            detail += "，并暂停本次运行中的脚本内定时上传队列"
+        detail += "。配音、出图、合成等制作任务不会停止。继续吗？"
+        if not messagebox.askyesno("确认停止上传", detail):
+            return
+
+        self._upload_stop_generation += 1
+        self._script_publish_paused = True
+        for upload_job in browser_uploads:
+            upload_job.cancelled = True
+
+        errors = []
+        for job_id in pipeline_uploads:
+            try:
+                pr.stop_job(job_id)
+            except Exception as exc:
+                errors.append(f"{job_id}: {exc}")
+
+        self._refresh_jobs()
+        self._update_log()
+        if errors:
+            messagebox.showerror("部分上传停止失败", "\n".join(errors))
+        else:
+            messagebox.showinfo("已停止上传", f"已请求停止 {total} 个上传任务；其他制作任务继续运行。")
 
     def _stop_all_jobs(self):
         """Stop every active worker, including jobs currently in the upload stage."""
