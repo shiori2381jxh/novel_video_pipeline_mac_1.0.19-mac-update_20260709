@@ -564,6 +564,33 @@ def _datetime_from_numeric_parts(year: str, month: str, day: str, hour: str, min
         raise ValueError("日期或时间不存在，请检查年、月、日、时、分。") from exc
 
 
+def ab_test_confirmation_line(enabled: bool) -> str:
+    return "标题 A/B 测试：开启（提交 3 个候选标题）\n" if enabled else ""
+
+
+def make_schedule_choice(result: dict[str, object]) -> tuple[list[datetime], str, str, str, list[str], str, bool, int, bool] | None:
+    values = result.get("values")
+    configuration_name = result.get("configuration_name")
+    profile_name = result.get("profile_name")
+    channel_account = result.get("channel_account")
+    if not isinstance(values, list) or not isinstance(configuration_name, str) or not isinstance(profile_name, str) or not isinstance(channel_account, str):
+        return None
+    ordered_ids = result.get("job_ids")
+    if not isinstance(ordered_ids, list):
+        return None
+    primary_page = str(result.get("primary_page") or "main")
+    publish_together = bool(result.get("publish_together", False))
+    try:
+        short_offset = int(result.get("short_offset", -5))
+    except (TypeError, ValueError):
+        short_offset = -5
+    return (
+        values, configuration_name, profile_name, channel_account,
+        [str(job_id) for job_id in ordered_ids], primary_page,
+        publish_together, short_offset, bool(result.get("ab_test_enabled", False)),
+    )
+
+
 class PipelineGUI:
     def __init__(self, root: tk.Tk):
         self.root = root
@@ -5617,7 +5644,7 @@ class PipelineGUI:
             for job_id in ids:
                 pr.append_log(pr.job_dir_for(job_id), message)
 
-    def _ask_batch_schedule_datetimes(self, title: str, ids: list[str], mode: str) -> tuple[list[datetime], str, str, str, list[str], str, bool, int] | None:
+    def _ask_batch_schedule_datetimes(self, title: str, ids: list[str], mode: str) -> tuple[list[datetime], str, str, str, list[str], str, bool, int, bool] | None:
         # Keep the scheduler and channel editor on one authoritative saved
         # configuration, even when scheduling starts from the task menu.
         try:
@@ -5734,6 +5761,7 @@ class PipelineGUI:
 
         publish_together_var = tk.BooleanVar(value=True)
         short_offset_var = tk.StringVar(value="-5")
+        ab_test_enabled_var = tk.BooleanVar(value=bool(selected_settings.get("youtube_ab_test_enabled", False)))
 
         def make_short_controls(parent, paired_label: str):
             controls = ttk.Frame(parent)
@@ -5807,6 +5835,7 @@ class PipelineGUI:
                     _cleaned, settings = config.profile_settings(selected_name)
             except Exception:
                 settings = {}
+            ab_test_enabled_var.set(bool(settings.get("youtube_ab_test_enabled", False)))
             preferred = str(settings.get("browser_active_profile", "") or "").strip()
             channel_var.set(preferred if preferred in names else names[0])
 
@@ -6071,6 +6100,8 @@ class PipelineGUI:
         main_action_buttons[0].pack(side=tk.LEFT)
         main_action_buttons[1].pack(side=tk.LEFT, padx=(6, 0))
         main_action_buttons[2].pack(side=tk.LEFT, padx=(6, 0))
+        if mode == "youtube":
+            ttk.Checkbutton(actions, text="开启 A/B 测试", variable=ab_test_enabled_var).pack(side=tk.LEFT, padx=(18, 0))
         if schedule_tabs is not None and short_page is not None:
             def refresh_page_actions(_event=None):
                 state = "disabled" if schedule_tabs.select() == str(short_page) else "normal"
@@ -6151,6 +6182,7 @@ class PipelineGUI:
             result["primary_page"] = primary_page
             result["publish_together"] = bool(publish_together_var.get())
             result["short_offset"] = short_offset
+            result["ab_test_enabled"] = bool(ab_test_enabled_var.get()) if mode == "youtube" else False
             win.destroy()
 
         ttk.Button(actions, text="确定", style="Primary.TButton", command=accept).pack(side=tk.RIGHT)
@@ -6172,26 +6204,7 @@ class PipelineGUI:
                     previous_grab.focus_force()
             except Exception:
                 pass
-        values = result.get("values")
-        configuration_name = result.get("configuration_name")
-        profile_name = result.get("profile_name")
-        channel_account = result.get("channel_account")
-        if not isinstance(values, list) or not isinstance(configuration_name, str) or not isinstance(profile_name, str) or not isinstance(channel_account, str):
-            return None
-        ordered_ids = result.get("job_ids")
-        if not isinstance(ordered_ids, list):
-            return None
-        primary_page = str(result.get("primary_page") or "main")
-        publish_together = bool(result.get("publish_together", False))
-        try:
-            short_offset = int(result.get("short_offset", -5))
-        except (TypeError, ValueError):
-            short_offset = -5
-        return (
-            values, configuration_name, profile_name, channel_account,
-            [str(job_id) for job_id in ordered_ids], primary_page,
-            publish_together, short_offset,
-        )
+        return make_schedule_choice(result)
 
     def _switch_active_channel_schedule_mode(self, mode: str, scheduled: datetime,
                                              profile_name_override: str = "") -> str | None:
@@ -6335,7 +6348,7 @@ class PipelineGUI:
         (
             scheduled_rows, selected_configuration_name, selected_profile_name,
             selected_channel_account, ids, primary_page, publish_together,
-            short_offset_minutes,
+            short_offset_minutes, ab_test_enabled,
         ) = schedule_choice
         publish_main = primary_page == "main" or publish_together
         publish_short = primary_page == "short" or publish_together
@@ -6365,18 +6378,21 @@ class PipelineGUI:
                     f"   Short → {main_target + timedelta(minutes=short_offset_minutes):%Y-%m-%d %H:%M}"
                 )
         preview = "\n".join(preview_lines)
+        ab_test_line = ab_test_confirmation_line(ab_test_enabled)
         if not messagebox.askyesno(
             "确认油管内定时发布",
             f"使用配置：{selected_configuration_name}\n频道方案：{profile_name}\n"
-            f"频道账号：{channel_account}\n时区：{timezone_text}\n\n"
+            f"频道账号：{channel_account}\n时区：{timezone_text}\n"
+            f"{ab_test_line}\n"
             f"{preview}\n\n确认使用这个配置和频道发布定时任务吗？",
         ):
             return
         try:
-            pr.apply_profile_to_jobs(ids, selected_configuration_name)
             config.load_profile(selected_configuration_name)
+            config.set("youtube_ab_test_enabled", ab_test_enabled)
             config.save_profile(selected_configuration_name)
             config.save()
+            pr.apply_profile_to_jobs(ids, selected_configuration_name)
             self._refresh_config_form()
             if hasattr(self, "profile_var"):
                 self.profile_var.set(selected_configuration_name)
@@ -6617,7 +6633,7 @@ class PipelineGUI:
         (
             scheduled_rows, selected_configuration_name, selected_profile_name,
             selected_channel_account, ids, _primary_page, _publish_together,
-            _short_offset_minutes,
+            _short_offset_minutes, _ab_test_enabled,
         ) = schedule_choice
         try:
             _cleaned, selected_settings = config.profile_settings(selected_configuration_name)
