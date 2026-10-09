@@ -7,6 +7,27 @@ from app import pipeline_runner as pr
 from app import gui
 
 
+def test_gui_import_installs_selected_package_after_confirmation(monkeypatch, tmp_path):
+    app = object.__new__(gui.PipelineGUI)
+    package = tmp_path / "mine.novelvideoconfig"
+    calls = []
+    monkeypatch.setattr(gui.filedialog, "askopenfilename", lambda **_kwargs: str(package))
+    monkeypatch.setattr(gui.messagebox, "askyesno", lambda *_args, **_kwargs: True)
+    monkeypatch.setattr(gui.personal_config_package, "inspect_personal_config_package", lambda _path: {"profile_count": 2})
+    monkeypatch.setattr(
+        gui.personal_config_package,
+        "install_personal_config_package",
+        lambda path: calls.append(path) or {"backup_dir": tmp_path / "backup"},
+    )
+    monkeypatch.setattr(gui.messagebox, "showinfo", lambda *_args, **_kwargs: None)
+    monkeypatch.setattr(gui.config, "load", lambda: None)
+    monkeypatch.setattr(app, "_refresh_config_form", lambda: None, raising=False)
+
+    app._import_personal_config()
+
+    assert calls == [package]
+
+
 def test_preliminary_package_excludes_nested_mp4_but_keeps_short_audio_and_text(monkeypatch, tmp_path):
     jobs_dir = tmp_path / "jobs"
     package_root = tmp_path / "预备分"

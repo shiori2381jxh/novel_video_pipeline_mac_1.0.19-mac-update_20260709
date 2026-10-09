@@ -39,7 +39,8 @@ if not exist "%SETUP_MARKER%" (
 
 echo Starting Novel Video Pipeline GUI...
 echo Project: %PROJECT_ROOT%
-"%VENV_PYTHON%" -m app.gui >> "%PROJECT_ROOT%\data\runtime\gui_launch.log" 2>&1
+"%VENV_PYTHON%" "%PROJECT_ROOT%\scripts\register_personal_config_windows.py" "%PROJECT_ROOT%\启动.bat" >nul 2>&1
+"%VENV_PYTHON%" -m app.gui %* >> "%PROJECT_ROOT%\data\runtime\gui_launch.log" 2>&1
 set "RESULT=%errorlevel%"
 if not "%RESULT%"=="0" (
     echo.

@@ -34,6 +34,7 @@ except Exception as exc:
 from app import pipeline_runner as pr
 from app import upload as browser_upload
 from app import script_publish_scheduler as publish_scheduler
+from app import personal_config_package
 from app.api_probe import probe_image, probe_llm, probe_tts
 from app.autotune import run_startup_autotune
 from app.config import DATA_DIR, config, marketing_contract
@@ -1801,6 +1802,12 @@ class PipelineGUI:
         # Without this binding, only the displayed name changes while all form
         # fields (and the configuration used for a run) remain from the prior profile.
         self.profile_combo.bind("<<ComboboxSelected>>", self._on_profile_selected)
+        profile_menu = tk.Menu(profile_box, tearoff=False)
+        profile_menu.add_command(text="导出完整个人配置…", command=self._export_personal_config)
+        profile_menu.add_command(text="导入个人配置…", command=self._import_personal_config)
+        self._profile_context_menu = profile_menu
+        for widget in (profile_box, profile_line, self.profile_combo):
+            widget.bind("<Button-3>", self._show_profile_context_menu, add="+")
 
         section("系统与依赖")
         check("启动时检测依赖", "dependency_check_on_startup")
@@ -2614,6 +2621,63 @@ class PipelineGUI:
     def _save_profile(self):
         profile_name = self._apply_config_form(save_profile=True)
         messagebox.showinfo("已保存", f"已保存到配置方案：{profile_name}")
+
+    def _show_profile_context_menu(self, event):
+        self._profile_context_menu.tk_popup(event.x_root, event.y_root)
+
+    def _export_personal_config(self):
+        destination = filedialog.asksaveasfilename(
+            title="导出完整个人配置",
+            defaultextension=personal_config_package.PERSONAL_CONFIG_EXTENSION,
+            filetypes=[("个人配置包", "*.novelvideoconfig")],
+        )
+        if not destination:
+            return
+        try:
+            self._apply_config_form(save_profile=True)
+            path = personal_config_package.export_personal_config_package(Path(destination))
+        except Exception as exc:
+            messagebox.showerror("导出个人配置失败", str(exc), parent=self.root)
+            return
+        messagebox.showinfo(
+            "个人配置已导出",
+            f"已创建：{path.name}\n\n此文件包含 API Key 和浏览器登录状态，请仅自己保管。",
+            parent=self.root,
+        )
+
+    def _import_personal_config(self, path: Path | None = None):
+        if path is None:
+            selected = filedialog.askopenfilename(
+                title="导入个人配置",
+                filetypes=[("个人配置包", "*.novelvideoconfig")],
+            )
+            if not selected:
+                return
+            path = Path(selected)
+        try:
+            info = personal_config_package.inspect_personal_config_package(path)
+        except Exception as exc:
+            messagebox.showerror("无法导入个人配置", str(exc), parent=getattr(self, "root", None))
+            return
+        if not messagebox.askyesno(
+            "安装个人配置",
+            f"要安装「{path.name}」吗？\n\n其中包含 API Key、浏览器登录状态和 {info['profile_count']} 个配置方案。"
+            "\n当前个人配置会先自动备份。",
+            parent=getattr(self, "root", None),
+        ):
+            return
+        try:
+            result = personal_config_package.install_personal_config_package(path)
+            config.load()
+            self._refresh_config_form()
+        except Exception as exc:
+            messagebox.showerror("导入个人配置失败", str(exc), parent=getattr(self, "root", None))
+            return
+        messagebox.showinfo(
+            "个人配置已安装",
+            f"原配置备份在：{result['backup_dir']}\n\n请重启 GUI 后再使用浏览器上传。",
+            parent=getattr(self, "root", None),
+        )
 
     def _create_profile(self):
         suggested = config.suggest_profile_name()
@@ -9062,9 +9126,14 @@ class PipelineGUI:
             messagebox.showerror("打开任务文件夹失败", str(exc))
 
 
-def main():
+def main(argv: list[str] | None = None):
     root = tk.Tk()
-    PipelineGUI(root)
+    app = PipelineGUI(root)
+    arguments = argv if argv is not None else sys.argv[1:]
+    if arguments:
+        candidate = Path(arguments[0])
+        if candidate.suffix.lower() == personal_config_package.PERSONAL_CONFIG_EXTENSION:
+            root.after(0, lambda: app._import_personal_config(candidate))
     root.mainloop()
 
 
