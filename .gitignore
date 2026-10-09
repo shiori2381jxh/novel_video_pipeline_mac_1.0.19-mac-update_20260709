@@ -20,6 +20,7 @@ __pycache__/
 *.pem
 *.key
 *.p12
+*.novelvideoconfig
 
 # User settings, profiles, projects, generated media, and browser sessions
 data/*
