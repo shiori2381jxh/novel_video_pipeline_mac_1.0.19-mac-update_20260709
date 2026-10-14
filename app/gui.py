@@ -1803,8 +1803,8 @@ class PipelineGUI:
         # fields (and the configuration used for a run) remain from the prior profile.
         self.profile_combo.bind("<<ComboboxSelected>>", self._on_profile_selected)
         profile_menu = tk.Menu(profile_box, tearoff=False)
-        profile_menu.add_command(text="导出完整个人配置…", command=self._export_personal_config)
-        profile_menu.add_command(text="导入个人配置…", command=self._import_personal_config)
+        profile_menu.add_command(label="导出完整个人配置…", command=self._export_personal_config)
+        profile_menu.add_command(label="导入个人配置…", command=self._import_personal_config)
         self._profile_context_menu = profile_menu
         for widget in (profile_box, profile_line, self.profile_combo):
             widget.bind("<Button-3>", self._show_profile_context_menu, add="+")
