@@ -1,6 +1,6 @@
 import pytest
 
-from app.text_annotations import subtitle_display_text, tts_narration_text
+from app.text_annotations import has_inline_furigana, subtitle_display_text, tts_narration_text
 from app import pipeline_runner
 from app.pipeline_runner import _prepare_tts_pronunciation
 from app.stages.stage2_clean import Segment
@@ -42,6 +42,22 @@ def test_tts_narration_supports_half_width_parentheses_and_cleans_symbols_after_
 
 def test_tts_keeps_non_furigana_parenthetical_content_without_parenthesis_symbols():
     assert tts_narration_text("彼（注釈）(note)は来た") == "彼注釈noteは来た"
+
+
+@pytest.mark.parametrize(
+    ("source", "expected_tts", "expected_subtitle"),
+    [
+        ("は（わ）", "わ", "は"),
+        ("私は（わ）グラントを見た。", "私わグラントを見た。", "私はグラントを見た。"),
+        ("魔女殿（まじょどの）は（わ）来た。", "まじょどのわ来た。", "魔女殿は来た。"),
+        ("綺麗（きれい）だわ（わ）。", "きれいだわ。", "綺麗だわ。"),
+        ("エヴァリアを（わ）見た。", "エヴァリアを見た。", "エヴァリアを見た。"),
+    ],
+)
+def test_particle_style_annotations_do_not_corrupt_tts_or_display(source, expected_tts, expected_subtitle):
+    assert has_inline_furigana(source) is True
+    assert tts_narration_text(source) == expected_tts
+    assert subtitle_display_text(source) == expected_subtitle
 
 
 def test_tts_preparation_applies_inline_furigana_for_any_provider(tmp_path):

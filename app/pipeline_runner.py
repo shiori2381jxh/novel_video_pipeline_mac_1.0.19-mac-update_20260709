@@ -1283,7 +1283,9 @@ def apply_profile_to_jobs(job_ids: Iterable[str], profile_name: str) -> tuple[st
 
 def select_next_queued_job(rows: list[dict], *, exclude_job_id: str | None = None) -> str | None:
     """Choose an eligible queued job without allowing a longform batch to interleave."""
-    eligible = {"queued", "stopped", "preprocessed"}
+    # ``stopped`` is an explicit operator pause, not a queue state.  A
+    # finishing worker must never silently restart a task the operator stopped.
+    eligible = {"queued", "preprocessed"}
     grouped: dict[tuple[str, str], tuple[dict, dict]] = {}
     ordinary: list[dict] = []
     for row in rows:
@@ -1360,7 +1362,7 @@ def start_next_queued_job(*, exclude_job_id: str | None = None, on_log: LogFn = 
         row = next(item for item in rows if str(item.get("job_id") or "") == job_id)
         rows.remove(row)
         st = load_status(job_id)
-        if st.get("worker_alive") or st.get("stage") not in {"queued", "stopped", "preprocessed"}:
+        if st.get("worker_alive") or st.get("stage") not in {"queued", "preprocessed"}:
             continue
         input_text = str(st.get("input") or "")
         if not input_text:

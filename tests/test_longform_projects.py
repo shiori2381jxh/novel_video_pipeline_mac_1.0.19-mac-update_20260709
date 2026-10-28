@@ -190,6 +190,16 @@ def test_queue_selector_blocks_other_jobs_while_a_batch_member_is_running(monkey
     assert pipeline_runner.select_next_queued_job(rows) is None
 
 
+def test_queue_selector_keeps_stopped_jobs_paused():
+    rows = [
+        {"job_id": "stopped", "stage": "stopped", "_status": {}},
+        {"job_id": "queued", "stage": "queued", "_status": {}},
+    ]
+
+    assert pipeline_runner.select_next_queued_job(rows) == "queued"
+    assert pipeline_runner.select_next_queued_job(rows[:1]) is None
+
+
 def test_failure_helper_pauses_its_longform_batch(monkeypatch):
     monkeypatch.setattr(pipeline_runner, "load_status", lambda _job_id: {"project_id": "p", "longform_batch_id": "batch-a"})
     calls = []
