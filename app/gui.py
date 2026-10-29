@@ -34,6 +34,7 @@ except Exception as exc:
 from app import pipeline_runner as pr
 from app import upload as browser_upload
 from app import script_publish_scheduler as publish_scheduler
+from app import youtube_schedule_queue
 from app import personal_config_package
 from app.api_probe import probe_image, probe_llm, probe_tts
 from app.autotune import run_startup_autotune
@@ -6389,6 +6390,53 @@ class PipelineGUI:
             icon=messagebox.WARNING,
         )
 
+    def _enqueue_youtube_schedule_requests(
+        self,
+        ids: list[str],
+        scheduled_rows: list[datetime],
+        configuration_name: str,
+        profile_name: str,
+        timezone_text: str,
+        publish_main: bool,
+        publish_short: bool,
+        short_offset_minutes: int,
+        ab_test_enabled: bool,
+    ) -> list[dict]:
+        """Persist confirmed Studio submissions without claiming browser ownership."""
+        if len(ids) != len(scheduled_rows):
+            raise ValueError("定时任务和定时时间数量不一致")
+        entries = []
+        for job_id, target in zip(ids, scheduled_rows):
+            entries.append({
+                "job_id": str(job_id),
+                "configuration_name": str(configuration_name),
+                "profile_name": str(profile_name),
+                "scheduled_at": target.strftime("%Y-%m-%dT%H:%M"),
+                "timezone": str(timezone_text),
+                "publish_main": bool(publish_main),
+                "publish_short": bool(publish_short),
+                "short_offset_minutes": int(short_offset_minutes),
+                "ab_test_enabled": bool(ab_test_enabled),
+            })
+        rows = youtube_schedule_queue.enqueue(entries)
+        for job_id, target in zip(ids, scheduled_rows):
+            updates = {
+                "publish_schedule_mode": "youtube",
+                "publish_scheduled_at": target.strftime("%Y-%m-%dT%H:%M"),
+                "publish_schedule_profile": profile_name,
+                "publish_config_profile": configuration_name,
+                "publish_schedule_state": "queued",
+                "publish_schedule_error": "",
+            }
+            if publish_short:
+                updates.update({
+                    "short_scheduled_at": (target + timedelta(minutes=short_offset_minutes)).strftime("%Y-%m-%dT%H:%M"),
+                    "short_schedule_state": "queued",
+                    "short_upload_error": "",
+                })
+            pr.write_status(pr.job_dir_for(job_id), **updates)
+        return rows
+
     def _schedule_selected_jobs_on_youtube(self):
         ids = self._selected_job_ids()
         if not ids:
@@ -6470,23 +6518,22 @@ class PipelineGUI:
             return
         if publish_main:
             publish_scheduler.remove_jobs(ids)
-        for job_id, target in zip(ids, scheduled_rows):
-            status_updates = {
-                "publish_schedule_profile": profile_name,
-                "publish_config_profile": selected_configuration_name,
-            }
-            if publish_main:
-                status_updates.update({
-                    "publish_schedule_mode": "youtube",
-                    "publish_scheduled_at": target.strftime("%Y-%m-%dT%H:%M"),
-                    "publish_schedule_state": "uploading",
-                })
-            if publish_short:
-                status_updates.update({
-                    "short_scheduled_at": (target + timedelta(minutes=short_offset_minutes)).strftime("%Y-%m-%dT%H:%M"),
-                    "short_schedule_state": "uploading",
-                })
-            pr.write_status(pr.job_dir_for(job_id), **status_updates)
+        rows = self._enqueue_youtube_schedule_requests(
+            ids,
+            scheduled_rows,
+            selected_configuration_name,
+            profile_name,
+            timezone_text,
+            publish_main,
+            publish_short,
+            short_offset_minutes,
+            ab_test_enabled,
+        )
+        self._refresh_jobs()
+        messagebox.showinfo(
+            "油管内定时已加入队列",
+            f"已加入 {len(rows)} 个定时上传任务，将按队列顺序逐个提交。",
+        )
 
         def worker():
             errors = []
@@ -6561,7 +6608,9 @@ class PipelineGUI:
                     break
             self.root.after(0, lambda: self._finish_combined_schedule(ids, errors, publish_main, publish_short))
 
-        threading.Thread(target=worker, daemon=True).start()
+        # The old direct batch worker remains below temporarily while the
+        # durable single-submitter is introduced; it is intentionally not
+        # started here, so a second dialog cannot race the first batch.
 
     def _finish_combined_schedule(self, ids: list[str], errors: list[str],
                                   publish_main: bool, publish_short: bool):
@@ -8697,6 +8746,15 @@ class PipelineGUI:
         """Return a clear upload state for the queue's YouTube column."""
         if bool(status.get("youtube_manually_marked_uploaded")):
             return "✓ 上传成功"
+        schedule_state = str(status.get("publish_schedule_state") or "").strip().lower()
+        schedule_labels = {
+            "queued": "排队等待",
+            "submitting": "正在提交定时",
+            "scheduled": "✓ 已预约",
+            "needs_review": "预约需要检查",
+        }
+        if schedule_state in schedule_labels:
+            return schedule_labels[schedule_state]
         youtube_url = str(status.get("youtube_url") or "").strip()
         if youtube_url:
             return "✓ 已上传"
