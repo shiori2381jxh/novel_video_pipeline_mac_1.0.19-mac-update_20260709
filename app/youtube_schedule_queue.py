@@ -108,7 +108,7 @@ def next_pending() -> dict | None:
     return None
 
 
-def recover_interrupted(receipt_lookup: Callable[[str], bool]) -> list[dict]:
+def recover_interrupted(receipt_lookup: Callable[[dict], bool]) -> list[dict]:
     """Resolve submission entries left behind by an unclean GUI shutdown."""
     with _LOCK:
         payload = _read()
@@ -116,8 +116,7 @@ def recover_interrupted(receipt_lookup: Callable[[str], bool]) -> list[dict]:
         for item in payload["items"]:
             if not isinstance(item, dict) or str(item.get("state") or "") != "submitting":
                 continue
-            job_id = str(item.get("job_id") or "")
-            if receipt_lookup(job_id):
+            if receipt_lookup(dict(item)):
                 item.update({"state": "scheduled", "last_error": ""})
             else:
                 item.update({

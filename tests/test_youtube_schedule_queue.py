@@ -21,7 +21,7 @@ def test_interrupted_submission_without_receipt_blocks_later_queued_work(monkeyp
     first, second = queue.enqueue([{"job_id": "first"}, {"job_id": "second"}])
     queue.update_item(first["id"], state="submitting")
 
-    queue.recover_interrupted(lambda _job_id: False)
+    queue.recover_interrupted(lambda _item: False)
 
     assert [(item["job_id"], item["state"]) for item in queue.load_items()] == [
         ("first", "needs_review"),
@@ -37,7 +37,23 @@ def test_interrupted_submission_with_receipt_allows_next_item(monkeypatch, tmp_p
     first, second = queue.enqueue([{"job_id": "first"}, {"job_id": "second"}])
     queue.update_item(first["id"], state="submitting")
 
-    queue.recover_interrupted(lambda job_id: job_id == "first")
+    queue.recover_interrupted(lambda item: item["job_id"] == "first")
 
     assert queue.load_items()[0]["state"] == "scheduled"
     assert queue.next_pending()["id"] == second["id"]
+
+
+def test_recovery_passes_combined_item_to_receipt_check(monkeypatch, tmp_path):
+    """A main-and-Short submission must verify both receipts after a restart."""
+    monkeypatch.setattr(queue, "QUEUE_FILE", tmp_path / "youtube_schedule_queue.json")
+
+    (item,) = queue.enqueue([{"job_id": "combined", "publish_main": True, "publish_short": True}])
+    queue.update_item(item["id"], state="submitting")
+    checked_items = []
+
+    queue.recover_interrupted(lambda current: checked_items.append(current) or False)
+
+    assert len(checked_items) == 1
+    assert checked_items[0]["job_id"] == "combined"
+    assert checked_items[0]["publish_main"] is True
+    assert checked_items[0]["publish_short"] is True

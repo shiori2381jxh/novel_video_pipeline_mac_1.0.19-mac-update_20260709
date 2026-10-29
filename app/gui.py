@@ -609,6 +609,9 @@ class PipelineGUI:
         self._dependency_check_running = False
         self._script_upload_running = False
         self._script_publish_paused = False
+        self._youtube_schedule_submission_running = False
+        self._youtube_schedule_submission_entry_id = ""
+        self._youtube_schedule_queue_recovered = False
         self._active_browser_upload_jobs: dict[str, browser_upload._Job] = {}
         self._upload_stop_generation = 0
         self._image_failure_prompted: set[str] = set()
@@ -635,6 +638,7 @@ class PipelineGUI:
         self.root.after(900, self._start_edge_voice_detection)
         self.root.after(2400, self._maybe_check_update_on_startup)
         self.root.after(3500, self._poll_script_publish_queue)
+        self.root.after(3600, self._poll_youtube_schedule_queue)
 
     def _install_text_edit_shortcuts(self):
         """Make Select All reliable in editable fields on every supported Tk build."""
@@ -1361,6 +1365,10 @@ class PipelineGUI:
         self._youtube_mark_uploaded_menu_index = self.job_context_menu.index(tk.END)
         self.job_schedule_menu = tk.Menu(self.job_context_menu, tearoff=False)
         self.job_schedule_menu.add_command(label="1.油管内定时", command=self._schedule_selected_jobs_on_youtube)
+        self.job_schedule_menu.add_command(
+            label="2.处理油管内定时待检查项",
+            command=self._resolve_selected_youtube_schedule_review,
+        )
         self.job_schedule_menu.add_command(label="3.脚本内定时", command=self._schedule_selected_jobs_in_script)
         self.job_context_menu.add_cascade(label="定时任务", menu=self.job_schedule_menu)
         # A cascade opens to the right on hover, keeping the everyday actions
@@ -6425,6 +6433,7 @@ class PipelineGUI:
                 "publish_scheduled_at": target.strftime("%Y-%m-%dT%H:%M"),
                 "publish_schedule_profile": profile_name,
                 "publish_config_profile": configuration_name,
+                "publish_schedule_timezone": timezone_text,
                 "publish_schedule_state": "queued",
                 "publish_schedule_error": "",
             }
@@ -6535,83 +6544,6 @@ class PipelineGUI:
             f"已加入 {len(rows)} 个定时上传任务，将按队列顺序逐个提交。",
         )
 
-        def worker():
-            errors = []
-            upload_generation = self._upload_stop_generation
-            for job_id, target in zip(ids, scheduled_rows):
-                if self._upload_batch_should_stop(upload_generation):
-                    break
-                main_done = not publish_main
-                short_done = not publish_short
-                try:
-                    if publish_main:
-                        upload_job = browser_upload._Job()
-                        self._active_browser_upload_jobs[job_id] = upload_job
-                        try:
-                            url = pr.upload_completed_job(
-                                job_id,
-                                on_log=lambda message, jid=job_id: pr.append_log(pr.job_dir_for(jid), message),
-                                profile_name_override=profile_name,
-                                schedule_enabled_override=True,
-                                scheduled_at_override=target.strftime("%Y-%m-%dT%H:%M"),
-                                schedule_timezone_override=timezone_text,
-                                browser_upload_job=upload_job,
-                            )
-                            if upload_job.is_cancelled():
-                                raise RuntimeError("用户停止了上传")
-                            pr.write_status(
-                                pr.job_dir_for(job_id),
-                                publish_schedule_state="scheduled",
-                                publish_schedule_url=url,
-                            )
-                            main_done = True
-                        finally:
-                            if self._active_browser_upload_jobs.get(job_id) is upload_job:
-                                self._active_browser_upload_jobs.pop(job_id, None)
-                    if publish_short:
-                        receipt = pr._read_json(pr.job_dir_for(job_id) / "upload_result.json", {})
-                        main_title = str(receipt.get("title") or "").strip() if isinstance(receipt, dict) else ""
-                        if not main_title:
-                            raise RuntimeError("没有找到正片实际上传标题，Short 已停止上传")
-                        short_target = target + timedelta(minutes=short_offset_minutes)
-                        short_job = browser_upload._Job()
-                        self._active_browser_upload_jobs[f"short:{job_id}"] = short_job
-                        try:
-                            short_url = pr.upload_completed_short_job(
-                                job_id, main_title,
-                                on_log=lambda message, jid=job_id: pr.append_log(pr.job_dir_for(jid), message),
-                                profile_name_override=profile_name,
-                                scheduled_at_override=short_target.strftime("%Y-%m-%dT%H:%M"),
-                                schedule_timezone_override=timezone_text,
-                                browser_upload_job=short_job,
-                            )
-                            if short_job.is_cancelled():
-                                raise RuntimeError("用户停止了上传")
-                            pr.write_status(
-                                pr.job_dir_for(job_id), short_schedule_state="scheduled",
-                                short_schedule_url=short_url, short_upload_error="",
-                            )
-                            short_done = True
-                        finally:
-                            if self._active_browser_upload_jobs.get(f"short:{job_id}") is short_job:
-                                self._active_browser_upload_jobs.pop(f"short:{job_id}", None)
-                except Exception as exc:
-                    updates = {"publish_schedule_error": str(exc)}
-                    if publish_main and not main_done:
-                        updates["publish_schedule_state"] = "failed"
-                    if publish_short and not short_done:
-                        updates["short_schedule_state"] = "failed"
-                        updates["short_upload_error"] = str(exc)
-                    pr.write_status(pr.job_dir_for(job_id), **updates)
-                    errors.append(f"{job_id}: {exc}")
-                if self._upload_batch_should_stop(upload_generation):
-                    break
-            self.root.after(0, lambda: self._finish_combined_schedule(ids, errors, publish_main, publish_short))
-
-        # The old direct batch worker remains below temporarily while the
-        # durable single-submitter is introduced; it is intentionally not
-        # started here, so a second dialog cannot race the first batch.
-
     def _finish_combined_schedule(self, ids: list[str], errors: list[str],
                                   publish_main: bool, publish_short: bool):
         self._refresh_jobs()
@@ -6689,48 +6621,111 @@ class PipelineGUI:
             "确认 Short 定时", f"Short 将使用与正片完全相同的上传标题。\n相对正片：{direction} 5 分钟。\n\n{preview}\n\n确认开始上传并预定吗？"
         ):
             return
-
-        def worker():
-            errors = []
-            upload_generation = self._upload_stop_generation
-            for job_id, target, profile_name, configuration_name, main_title in entries:
-                if self._upload_batch_should_stop(upload_generation):
-                    break
-                upload_job = browser_upload._Job()
-                self._active_browser_upload_jobs[f"short:{job_id}"] = upload_job
+        queue_entries = []
+        for job_id, target, profile_name, configuration_name, _main_title in entries:
+            status = pr.load_status(job_id)
+            timezone_text = str(status.get("publish_schedule_timezone") or "").strip()
+            if not timezone_text:
                 try:
-                    config.load_profile(configuration_name)
-                    timezone_text = str(config.get("youtube_schedule_timezone", "Asia/Tokyo") or "Asia/Tokyo")
-                    pr.append_log(pr.job_dir_for(job_id), f"Short 定时：正片标题复用为 {main_title}；目标 {target:%Y-%m-%d %H:%M}")
-                    pr.upload_completed_short_job(
-                        job_id, main_title,
-                        on_log=lambda message, jid=job_id: pr.append_log(pr.job_dir_for(jid), message),
-                        profile_name_override=profile_name,
-                        scheduled_at_override=target.strftime("%Y-%m-%dT%H:%M"),
-                        schedule_timezone_override=timezone_text,
-                        browser_upload_job=upload_job,
+                    _cleaned, saved_settings = config.profile_settings(configuration_name)
+                    saved_profiles = _parse_upload_profiles(str(saved_settings.get("browser_profiles", "[]") or "[]"))
+                    saved_profile = next(
+                        (row for row in saved_profiles if str(row.get("name") or "") == profile_name),
+                        None,
                     )
-                    if upload_job.is_cancelled():
-                        raise RuntimeError("用户停止了上传")
-                    pr.write_status(pr.job_dir_for(job_id), short_scheduled_at=target.strftime("%Y-%m-%dT%H:%M"))
+                    timezone_text = str(
+                        (saved_profile or {}).get("youtube_schedule_timezone")
+                        or saved_settings.get("youtube_schedule_timezone")
+                        or "Asia/Tokyo"
+                    )
                 except Exception as exc:
-                    pr.write_status(pr.job_dir_for(job_id), short_upload_error=str(exc))
-                    errors.append(f"{job_id}: {exc}")
-                finally:
-                    if self._active_browser_upload_jobs.get(f"short:{job_id}") is upload_job:
-                        self._active_browser_upload_jobs.pop(f"short:{job_id}", None)
-                if self._upload_batch_should_stop(upload_generation):
-                    break
-            self.root.after(0, lambda: self._finish_short_schedule(entries, errors))
-
-        threading.Thread(target=worker, daemon=True).start()
-
-    def _finish_short_schedule(self, entries, errors: list[str]):
+                    messagebox.showerror("读取配置失败", f"无法读取 {configuration_name} 的时区：\n{exc}")
+                    return
+            queue_entries.append({
+                "job_id": job_id,
+                "configuration_name": configuration_name,
+                "profile_name": profile_name,
+                "scheduled_at": (target - timedelta(minutes=offset_minutes)).strftime("%Y-%m-%dT%H:%M"),
+                "timezone": timezone_text,
+                "publish_main": False,
+                "publish_short": True,
+                "short_offset_minutes": offset_minutes,
+                "ab_test_enabled": False,
+            })
+        rows = youtube_schedule_queue.enqueue(queue_entries)
+        for job_id, target, _profile_name, _configuration_name, _main_title in entries:
+            pr.write_status(
+                pr.job_dir_for(job_id),
+                short_scheduled_at=target.strftime("%Y-%m-%dT%H:%M"),
+                short_schedule_state="queued",
+                short_upload_error="",
+            )
         self._refresh_jobs()
-        if errors:
-            messagebox.showerror("Short 定时需要检查", "\n".join(errors))
+        messagebox.showinfo(
+            "Short 已加入油管内定时队列",
+            f"已加入 {len(rows)} 个 Short 定时任务，将按队列顺序逐个提交。",
+        )
+
+    def _resolve_selected_youtube_schedule_review(self) -> None:
+        """Let the operator explicitly resolve a crash-interrupted Studio submission."""
+        selected_ids = set(self._selected_job_ids())
+        review_items = [
+            item for item in youtube_schedule_queue.load_items()
+            if str(item.get("state") or "") == "needs_review"
+            and str(item.get("job_id") or "") in selected_ids
+        ]
+        if not review_items:
+            messagebox.showwarning("没有待检查项", "选中的任务没有需要检查的油管内定时提交。")
+            return
+        completed = messagebox.askyesnocancel(
+            "处理油管内定时待检查项",
+            "请先在 YouTube Studio 检查每个任务对应的视频。\n\n"
+            "选择“是”：Studio 中所有需要提交的视频都已预约，标记完成并继续后续队列。\n"
+            "选择“否”：Studio 中尚未完成，下一步可选择重新排队或跳过。\n"
+            "选择“取消”：不作修改。",
+            icon=messagebox.WARNING,
+        )
+        if completed is None:
+            return
+        if completed:
+            for item in review_items:
+                entry_id = str(item.get("id") or "")
+                job_id = str(item.get("job_id") or "")
+                youtube_schedule_queue.update_item(entry_id, state="scheduled", last_error="")
+                updates = {}
+                if bool(item.get("publish_main")):
+                    updates.update({"publish_schedule_state": "scheduled", "publish_schedule_error": ""})
+                if bool(item.get("publish_short")):
+                    updates.update({"short_schedule_state": "scheduled", "short_upload_error": ""})
+                if updates:
+                    pr.write_status(pr.job_dir_for(job_id), **updates)
+            message = "已标记为完成，后续油管内定时队列会继续提交。"
         else:
-            messagebox.showinfo("Short 预约完成", f"已为 {len(entries)} 个 Short 完成 YouTube 定时预约。")
+            retry = messagebox.askyesno(
+                "未完成的 Studio 提交",
+                "确认 Studio 中没有对应的未完成预约吗？\n\n"
+                "选择“是”：重新排队，稍后重新提交。\n"
+                "选择“否”：跳过这些队列项，不会自动上传。",
+                icon=messagebox.WARNING,
+            )
+            target_state = "queued" if retry else "cancelled"
+            for item in review_items:
+                entry_id = str(item.get("id") or "")
+                job_id = str(item.get("job_id") or "")
+                youtube_schedule_queue.update_item(entry_id, state=target_state, last_error="")
+                updates = {}
+                if bool(item.get("publish_main")) and not bool(item.get("main_scheduled")):
+                    updates.update({"publish_schedule_state": target_state, "publish_schedule_error": ""})
+                if bool(item.get("publish_short")) and not bool(item.get("short_scheduled")):
+                    updates.update({"short_schedule_state": target_state, "short_upload_error": ""})
+                if updates:
+                    pr.write_status(pr.job_dir_for(job_id), **updates)
+            message = (
+                "已重新加入油管内定时队列。"
+                if retry else "已跳过这些油管内定时队列项。"
+            )
+        self._refresh_jobs()
+        messagebox.showinfo("油管内定时待检查项已处理", message)
 
     def _schedule_selected_jobs_in_script(self):
         ids = self._selected_job_ids()
@@ -7521,7 +7516,15 @@ class PipelineGUI:
                 pipeline_uploads.append(job_id)
 
         browser_uploads = list(self._active_browser_upload_jobs.values())
-        if not pipeline_uploads and not browser_uploads and not self._script_upload_running:
+        youtube_schedule_submission_running = bool(
+            getattr(self, "_youtube_schedule_submission_running", False)
+        )
+        if (
+            not pipeline_uploads
+            and not browser_uploads
+            and not self._script_upload_running
+            and not youtube_schedule_submission_running
+        ):
             messagebox.showinfo("无需停止", "当前没有正在执行的上传任务。")
             return
 
@@ -7529,6 +7532,8 @@ class PipelineGUI:
         detail = f"将停止当前全部上传任务（共 {total} 个）"
         if self._script_upload_running:
             detail += "，并暂停本次运行中的脚本内定时上传队列"
+        if youtube_schedule_submission_running:
+            detail += "，并暂停本次运行中的油管内定时提交队列"
         detail += "。配音、出图、合成等制作任务不会停止。继续吗？"
         if not messagebox.askyesno("确认停止上传", detail):
             return
@@ -7569,7 +7574,15 @@ class PipelineGUI:
             if status.get("worker_alive") or status.get("stage") in active_stages:
                 running.append(job_id)
         browser_upload_count = len(self._active_browser_upload_jobs)
-        if not running and not self._script_upload_running and not browser_upload_count:
+        youtube_schedule_submission_running = bool(
+            getattr(self, "_youtube_schedule_submission_running", False)
+        )
+        if (
+            not running
+            and not self._script_upload_running
+            and not youtube_schedule_submission_running
+            and not browser_upload_count
+        ):
             messagebox.showinfo("无需停止", "当前没有正在运行或上传的任务。")
             return
         upload_count = sum(1 for job_id in running if pr.load_status(job_id).get("stage") == "upload")
@@ -7578,6 +7591,8 @@ class PipelineGUI:
             detail += f"，其中 {upload_count} 个正在上传"
         if self._script_upload_running:
             detail += "，并中止正在执行的脚本内定时上传"
+        if youtube_schedule_submission_running:
+            detail += "，并暂停正在执行的油管内定时提交"
         detail += "。已生成的中间文件会保留，可之后续跑。继续吗？"
         if not messagebox.askyesno("确认停止一切任务", detail):
             return
@@ -8621,6 +8636,17 @@ class PipelineGUI:
 
     def _short_queue_status(self, job_id: str, status: dict) -> str:
         """Return a compact, per-job Short state for the queue table."""
+        schedule_state = str(status.get("short_schedule_state") or "").strip().lower()
+        schedule_labels = {
+            "queued": "Short 排队等待",
+            "submitting": "Short 正在提交",
+            "scheduled": "✓ Short 已预约",
+            "needs_review": "Short 预约需检查",
+            "failed": "Short 定时失败",
+            "cancelled": "Short 已跳过",
+        }
+        if schedule_state in schedule_labels:
+            return schedule_labels[schedule_state]
         short_path = Path(str(status.get("short_video") or pr.short_video_output_path(pr.job_dir_for(job_id))))
         if short_path.exists() and short_path.stat().st_size >= 100:
             return "已完成"
@@ -8752,6 +8778,8 @@ class PipelineGUI:
             "submitting": "正在提交定时",
             "scheduled": "✓ 已预约",
             "needs_review": "预约需要检查",
+            "failed": "定时提交失败",
+            "cancelled": "预约已跳过",
         }
         if schedule_state in schedule_labels:
             return schedule_labels[schedule_state]
@@ -8916,6 +8944,204 @@ class PipelineGUI:
             self._next_image_failure_scan_at = time.monotonic() + 15.0
             self._prompt_image_failure_choices()
         self.root.after(2500, self._poll_jobs)
+
+    def _youtube_schedule_receipt_exists(self, item: dict) -> bool:
+        job_id = str(item.get("job_id") or "")
+        if bool(item.get("publish_main")):
+            receipt = pr._read_json(pr.job_dir_for(job_id) / "upload_result.json", {})
+            main_scheduled = isinstance(receipt, dict) and (
+                str(receipt.get("schedule_status") or "").strip().lower() == "scheduled"
+                or str(receipt.get("publish_mode") or "").strip().lower() == "scheduled"
+            )
+            if not main_scheduled:
+                return False
+        if bool(item.get("publish_short")):
+            short_receipt = pr._read_json(pr.job_dir_for(job_id) / "short_upload_result.json", {})
+            short_scheduled = isinstance(short_receipt, dict) and (
+                str(short_receipt.get("schedule_status") or "").strip().lower() == "scheduled"
+                or str(short_receipt.get("publish_mode") or "").strip().lower() == "scheduled"
+            )
+            if not short_scheduled:
+                return False
+        return bool(item.get("publish_main")) or bool(item.get("publish_short"))
+
+    def _recover_youtube_schedule_queue(self) -> None:
+        """Resolve an interrupted Studio submit without risking a duplicate video."""
+        self._youtube_schedule_submission_running = False
+        self._youtube_schedule_submission_entry_id = ""
+        items = youtube_schedule_queue.recover_interrupted(self._youtube_schedule_receipt_exists)
+        self._youtube_schedule_queue_recovered = True
+        for item in items:
+            state = str(item.get("state") or "")
+            if state not in {"scheduled", "needs_review"}:
+                continue
+            job_id = str(item.get("job_id") or "")
+            if not job_id:
+                continue
+            error = str(item.get("last_error") or "请到 YouTube Studio 检查预约状态。")
+            updates = {}
+            if state == "scheduled":
+                if bool(item.get("publish_main")):
+                    updates.update({"publish_schedule_state": "scheduled", "publish_schedule_error": ""})
+                if bool(item.get("publish_short")):
+                    updates.update({"short_schedule_state": "scheduled", "short_upload_error": ""})
+            else:
+                if bool(item.get("publish_main")) and not bool(item.get("main_scheduled")):
+                    updates.update({"publish_schedule_state": "needs_review", "publish_schedule_error": error})
+                if bool(item.get("publish_short")) and not bool(item.get("short_scheduled")):
+                    updates.update({"short_schedule_state": "needs_review", "short_upload_error": error})
+            if updates:
+                pr.write_status(pr.job_dir_for(job_id), **updates)
+
+    def _poll_youtube_schedule_queue(self):
+        try:
+            if not self._youtube_schedule_queue_recovered:
+                self._recover_youtube_schedule_queue()
+            self._run_youtube_schedule_queue_once()
+        except Exception as exc:
+            self._append_probe_log(f"[油管内定时] 检查提交队列失败：{redact_secret_text(exc)}")
+        finally:
+            self.root.after(1500, self._poll_youtube_schedule_queue)
+
+    def _run_youtube_schedule_queue_once(self) -> None:
+        """Start exactly the earliest pending Studio submission, if idle."""
+        if self._youtube_schedule_submission_running or self._script_publish_paused:
+            return
+        item = youtube_schedule_queue.next_pending()
+        if item is None:
+            return
+        entry_id = str(item.get("id") or "")
+        job_id = str(item.get("job_id") or "")
+        if not entry_id or not job_id:
+            return
+        self._youtube_schedule_submission_running = True
+        self._youtube_schedule_submission_entry_id = entry_id
+        youtube_schedule_queue.update_item(entry_id, state="submitting", last_error="")
+        status_updates = {}
+        if bool(item.get("publish_main")) and not bool(item.get("main_scheduled")):
+            status_updates.update({"publish_schedule_state": "submitting", "publish_schedule_error": ""})
+        if bool(item.get("publish_short")) and not bool(item.get("short_scheduled")):
+            status_updates.update({"short_schedule_state": "submitting", "short_upload_error": ""})
+        if status_updates:
+            pr.write_status(pr.job_dir_for(job_id), **status_updates)
+        threading.Thread(target=self._submit_youtube_schedule_item, args=(item,), daemon=True).start()
+
+    def _submit_youtube_schedule_item(self, item: dict) -> None:
+        """Submit one durable queue item through the existing browser uploader."""
+        entry_id = str(item.get("id") or "")
+        job_id = str(item.get("job_id") or "")
+        profile_name = str(item.get("profile_name") or "")
+        target = str(item.get("scheduled_at") or "")
+        timezone_text = str(item.get("timezone") or "Asia/Tokyo")
+        publish_main = bool(item.get("publish_main"))
+        publish_short = bool(item.get("publish_short"))
+        main_scheduled = bool(item.get("main_scheduled"))
+        short_scheduled = bool(item.get("short_scheduled"))
+        upload_generation = self._upload_stop_generation
+        active_jobs: list[browser_upload._Job] = []
+        try:
+            configuration_name = str(item.get("configuration_name") or "").strip()
+            if configuration_name:
+                config.load_profile(configuration_name)
+            config.set("youtube_ab_test_enabled", bool(item.get("ab_test_enabled")))
+            main_title = ""
+            if publish_main and not main_scheduled:
+                main_job = browser_upload._Job()
+                active_jobs.append(main_job)
+                self._active_browser_upload_jobs[job_id] = main_job
+                try:
+                    url = pr.upload_completed_job(
+                        job_id,
+                        on_log=lambda message: pr.append_log(pr.job_dir_for(job_id), message),
+                        profile_name_override=profile_name,
+                        schedule_enabled_override=True,
+                        scheduled_at_override=target,
+                        schedule_timezone_override=timezone_text,
+                        browser_upload_job=main_job,
+                    )
+                    if main_job.is_cancelled() or self._upload_batch_should_stop(upload_generation):
+                        raise RuntimeError("用户停止了上传")
+                    youtube_schedule_queue.update_item(entry_id, main_scheduled=True)
+                    main_scheduled = True
+                    pr.write_status(
+                        pr.job_dir_for(job_id),
+                        publish_schedule_state="scheduled",
+                        publish_schedule_url=url,
+                        publish_schedule_error="",
+                    )
+                finally:
+                    if self._active_browser_upload_jobs.get(job_id) is main_job:
+                        self._active_browser_upload_jobs.pop(job_id, None)
+            if publish_short and not short_scheduled:
+                receipt = pr._read_json(pr.job_dir_for(job_id) / "upload_result.json", {})
+                main_title = str(receipt.get("title") or "").strip() if isinstance(receipt, dict) else ""
+                if not main_title:
+                    raise RuntimeError("没有找到正片实际上传标题，Short 已停止上传")
+                short_job = browser_upload._Job()
+                active_jobs.append(short_job)
+                short_key = f"short:{job_id}"
+                self._active_browser_upload_jobs[short_key] = short_job
+                try:
+                    short_target = datetime.strptime(target, "%Y-%m-%dT%H:%M") + timedelta(
+                        minutes=int(item.get("short_offset_minutes") or 0)
+                    )
+                    short_url = pr.upload_completed_short_job(
+                        job_id,
+                        main_title,
+                        on_log=lambda message: pr.append_log(pr.job_dir_for(job_id), message),
+                        profile_name_override=profile_name,
+                        scheduled_at_override=short_target.strftime("%Y-%m-%dT%H:%M"),
+                        schedule_timezone_override=timezone_text,
+                        browser_upload_job=short_job,
+                    )
+                    if short_job.is_cancelled() or self._upload_batch_should_stop(upload_generation):
+                        raise RuntimeError("用户停止了上传")
+                    youtube_schedule_queue.update_item(entry_id, short_scheduled=True)
+                    short_scheduled = True
+                    pr.write_status(
+                        pr.job_dir_for(job_id),
+                        short_schedule_state="scheduled",
+                        short_schedule_url=short_url,
+                        short_upload_error="",
+                    )
+                finally:
+                    if self._active_browser_upload_jobs.get(short_key) is short_job:
+                        self._active_browser_upload_jobs.pop(short_key, None)
+            youtube_schedule_queue.update_item(entry_id, state="scheduled", last_error="")
+        except Exception as exc:
+            message = redact_secret_text(exc)
+            cancelled = any(upload_job.is_cancelled() for upload_job in active_jobs) or self._upload_batch_should_stop(upload_generation)
+            if cancelled:
+                youtube_schedule_queue.update_item(entry_id, state="queued", last_error="用户停止了上传")
+                status_updates = {}
+                if publish_main and not main_scheduled:
+                    status_updates.update({
+                        "publish_schedule_state": "queued",
+                        "publish_schedule_error": "用户停止了上传；仍在队列中，可稍后继续。",
+                    })
+                if publish_short and not short_scheduled:
+                    status_updates.update({
+                        "short_schedule_state": "queued",
+                        "short_upload_error": "用户停止了上传；仍在队列中，可稍后继续。",
+                    })
+                if status_updates:
+                    pr.write_status(pr.job_dir_for(job_id), **status_updates)
+            else:
+                youtube_schedule_queue.update_item(entry_id, state="failed", last_error=message)
+                status_updates = {}
+                if publish_main and not main_scheduled:
+                    status_updates.update({"publish_schedule_state": "failed", "publish_schedule_error": message})
+                if publish_short and not short_scheduled:
+                    status_updates.update({"short_schedule_state": "failed", "short_upload_error": message})
+                if status_updates:
+                    pr.write_status(pr.job_dir_for(job_id), **status_updates)
+        finally:
+            self.root.after(0, self._finish_youtube_schedule_submission)
+
+    def _finish_youtube_schedule_submission(self) -> None:
+        self._youtube_schedule_submission_running = False
+        self._youtube_schedule_submission_entry_id = ""
+        self._refresh_jobs()
 
     def _poll_script_publish_queue(self):
         try:
