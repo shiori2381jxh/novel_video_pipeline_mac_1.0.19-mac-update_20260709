@@ -9014,17 +9014,33 @@ class PipelineGUI:
         job_id = str(item.get("job_id") or "")
         if not entry_id or not job_id:
             return
-        self._youtube_schedule_submission_running = True
-        self._youtube_schedule_submission_entry_id = entry_id
-        youtube_schedule_queue.update_item(entry_id, state="submitting", last_error="")
-        status_updates = {}
-        if bool(item.get("publish_main")) and not bool(item.get("main_scheduled")):
-            status_updates.update({"publish_schedule_state": "submitting", "publish_schedule_error": ""})
-        if bool(item.get("publish_short")) and not bool(item.get("short_scheduled")):
-            status_updates.update({"short_schedule_state": "submitting", "short_upload_error": ""})
-        if status_updates:
-            pr.write_status(pr.job_dir_for(job_id), **status_updates)
-        threading.Thread(target=self._submit_youtube_schedule_item, args=(item,), daemon=True).start()
+        marked_submitting = False
+        try:
+            youtube_schedule_queue.update_item(entry_id, state="submitting", last_error="")
+            marked_submitting = True
+            status_updates = {}
+            if bool(item.get("publish_main")) and not bool(item.get("main_scheduled")):
+                status_updates.update({"publish_schedule_state": "submitting", "publish_schedule_error": ""})
+            if bool(item.get("publish_short")) and not bool(item.get("short_scheduled")):
+                status_updates.update({"short_schedule_state": "submitting", "short_upload_error": ""})
+            if status_updates:
+                pr.write_status(pr.job_dir_for(job_id), **status_updates)
+            self._youtube_schedule_submission_running = True
+            self._youtube_schedule_submission_entry_id = entry_id
+            threading.Thread(target=self._submit_youtube_schedule_item, args=(item,), daemon=True).start()
+        except Exception:
+            self._youtube_schedule_submission_running = False
+            self._youtube_schedule_submission_entry_id = ""
+            if marked_submitting:
+                try:
+                    youtube_schedule_queue.update_item(
+                        entry_id,
+                        state="queued",
+                        last_error="提交线程未能启动；仍在队列中，将自动重试。",
+                    )
+                except Exception:
+                    pass
+            raise
 
     def _submit_youtube_schedule_item(self, item: dict) -> None:
         """Submit one durable queue item through the existing browser uploader."""

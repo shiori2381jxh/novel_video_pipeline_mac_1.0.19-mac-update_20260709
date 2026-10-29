@@ -1,5 +1,7 @@
 from datetime import datetime
 
+import pytest
+
 from app import gui
 from app import script_publish_scheduler as scheduler
 
@@ -110,6 +112,28 @@ def test_youtube_schedule_queue_does_not_start_second_submitter(monkeypatch):
     app._run_youtube_schedule_queue_once()
 
     assert called == []
+
+
+def test_youtube_schedule_queue_write_failure_does_not_leave_runner_busy(monkeypatch):
+    """A transient queue-file error must not freeze every later submission."""
+    app = object.__new__(gui.PipelineGUI)
+    app._youtube_schedule_submission_running = False
+    app._youtube_schedule_submission_entry_id = ""
+    app._script_publish_paused = False
+    monkeypatch.setattr(gui.youtube_schedule_queue, "next_pending", lambda: {
+        "id": "entry", "job_id": "story", "publish_main": True,
+    })
+    monkeypatch.setattr(
+        gui.youtube_schedule_queue,
+        "update_item",
+        lambda *_args, **_kwargs: (_ for _ in ()).throw(OSError("queue disk error")),
+    )
+
+    with pytest.raises(OSError, match="queue disk error"):
+        app._run_youtube_schedule_queue_once()
+
+    assert app._youtube_schedule_submission_running is False
+    assert app._youtube_schedule_submission_entry_id == ""
 
 
 def test_youtube_schedule_runner_marks_short_only_item_as_submitting(monkeypatch, tmp_path):
