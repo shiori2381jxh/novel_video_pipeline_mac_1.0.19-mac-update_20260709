@@ -1,0 +1,43 @@
+from app import youtube_schedule_queue as queue
+
+
+def test_enqueue_appends_later_batch_after_existing_batch(monkeypatch, tmp_path):
+    """Removing FIFO sequence ordering would let a newer batch leapfrog work."""
+    monkeypatch.setattr(queue, "QUEUE_FILE", tmp_path / "youtube_schedule_queue.json")
+
+    queue.enqueue([{"job_id": "first"}, {"job_id": "second"}])
+    queue.enqueue([{"job_id": "third"}, {"job_id": "fourth"}])
+
+    assert [item["job_id"] for item in queue.load_items()] == [
+        "first", "second", "third", "fourth",
+    ]
+    assert [item["state"] for item in queue.load_items()] == ["queued"] * 4
+
+
+def test_interrupted_submission_without_receipt_blocks_later_queued_work(monkeypatch, tmp_path):
+    """Automatically retrying an interrupted Studio click could duplicate a video."""
+    monkeypatch.setattr(queue, "QUEUE_FILE", tmp_path / "youtube_schedule_queue.json")
+
+    first, second = queue.enqueue([{"job_id": "first"}, {"job_id": "second"}])
+    queue.update_item(first["id"], state="submitting")
+
+    queue.recover_interrupted(lambda _job_id: False)
+
+    assert [(item["job_id"], item["state"]) for item in queue.load_items()] == [
+        ("first", "needs_review"),
+        ("second", "queued"),
+    ]
+    assert queue.next_pending() is None
+
+
+def test_interrupted_submission_with_receipt_allows_next_item(monkeypatch, tmp_path):
+    """A saved Studio receipt proves recovery can safely advance the FIFO queue."""
+    monkeypatch.setattr(queue, "QUEUE_FILE", tmp_path / "youtube_schedule_queue.json")
+
+    first, second = queue.enqueue([{"job_id": "first"}, {"job_id": "second"}])
+    queue.update_item(first["id"], state="submitting")
+
+    queue.recover_interrupted(lambda job_id: job_id == "first")
+
+    assert queue.load_items()[0]["state"] == "scheduled"
+    assert queue.next_pending()["id"] == second["id"]
