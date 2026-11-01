@@ -38,7 +38,6 @@ PLATFORM_COPY_FILES = {
     ),
 }
 COPY_DIRS = ("app", "assets", "docs", "scripts", "prompts", "vendor", "TTS试听")
-WINDOWS_CONFIG_ATTACHMENT_DIR = "personal_config_windows_20260903"
 IGNORE_DIRS = {"__pycache__", ".git", ".venv", "dist"}
 IGNORE_SUFFIXES = {".pyc", ".pyo"}
 IGNORE_FILES = {".DS_Store"}
@@ -157,12 +156,6 @@ def copy_source(staging: Path, target_platform: str) -> None:
             copy_file(src, staging / rel)
     for rel in COPY_DIRS:
         copy_directory(ROOT / rel, staging / rel)
-    if target_platform == "windows":
-        copy_directory(
-            ROOT / WINDOWS_CONFIG_ATTACHMENT_DIR,
-            staging / WINDOWS_CONFIG_ATTACHMENT_DIR,
-            required=True,
-        )
 
 
 def copy_sanitized_data(staging: Path, target_platform: str) -> None:
