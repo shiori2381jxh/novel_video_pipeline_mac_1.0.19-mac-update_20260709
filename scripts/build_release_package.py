@@ -41,6 +41,18 @@ COPY_DIRS = ("app", "assets", "docs", "scripts", "prompts", "vendor", "TTS试听
 IGNORE_DIRS = {"__pycache__", ".git", ".venv", "dist"}
 IGNORE_SUFFIXES = {".pyc", ".pyo"}
 IGNORE_FILES = {".DS_Store"}
+MANIFEST_NAME = "update-manifest.json"
+
+
+def required_entrypoints(target_platform: str) -> list[str]:
+    if target_platform not in PLATFORM_COPY_FILES:
+        raise RuntimeError(f"Unsupported release platform: {target_platform}")
+    return [
+        "app/gui.py",
+        "scripts/apply_update.py",
+        "requirements.txt",
+        *PLATFORM_COPY_FILES[target_platform],
+    ]
 
 
 def version() -> str:
@@ -68,6 +80,50 @@ def file_sha256(path: Path) -> str:
         for chunk in iter(lambda: handle.read(1024 * 1024), b""):
             digest.update(chunk)
     return digest.hexdigest()
+
+
+def create_update_manifest(staging: Path, *, version: str, platform: str, source_commit: str) -> dict:
+    required = required_entrypoints(platform)
+    managed = {
+        path.relative_to(staging).as_posix(): file_sha256(path)
+        for path in sorted(staging.rglob("*"))
+        if path.is_file() and path.name != MANIFEST_NAME
+    }
+    missing = [relative for relative in required if relative not in managed]
+    if missing:
+        raise RuntimeError(f"Release is missing required files: {', '.join(missing)}")
+    return {
+        "schema_version": 1,
+        "version": version,
+        "platform": platform,
+        "source_commit": source_commit,
+        "managed": managed,
+        "required_entrypoints": required,
+    }
+
+
+def verify_archive_manifest(zip_path: Path, expected_platform: str) -> dict:
+    with zipfile.ZipFile(zip_path, "r") as zf:
+        manifest_members = [name for name in zf.namelist() if name.endswith(MANIFEST_NAME)]
+        if len(manifest_members) != 1:
+            raise RuntimeError("Release archive must contain exactly one update manifest")
+        manifest_member = manifest_members[0]
+        prefix = manifest_member[: -len(MANIFEST_NAME)]
+        manifest = json.loads(zf.read(manifest_member).decode("utf-8"))
+        if manifest.get("platform") != expected_platform:
+            raise RuntimeError("Release manifest platform does not match expected platform")
+        for relative in manifest.get("required_entrypoints", []):
+            if f"{prefix}{relative}" not in zf.namelist():
+                raise RuntimeError(f"Release archive is missing required file: {relative}")
+        for relative, expected_digest in manifest.get("managed", {}).items():
+            member = f"{prefix}{relative}"
+            try:
+                actual_digest = hashlib.sha256(zf.read(member)).hexdigest()
+            except KeyError as exc:
+                raise RuntimeError(f"Release archive is missing managed file: {relative}") from exc
+            if actual_digest != expected_digest:
+                raise RuntimeError(f"Release archive digest mismatch: {relative}")
+    return manifest
 
 
 def api_key_fields() -> set[str]:
@@ -259,7 +315,17 @@ def build_platform_release(args: argparse.Namespace, target_platform: str) -> tu
     copy_sanitized_data(staging, target_platform)
     if target_platform == "macos":
         chmod_commands(staging)
+    package_manifest = create_update_manifest(
+        staging,
+        version=ver,
+        platform=target_platform,
+        source_commit=source_commit(),
+    )
+    (staging / MANIFEST_NAME).write_text(
+        json.dumps(package_manifest, ensure_ascii=False, indent=2), encoding="utf-8"
+    )
     digest = make_zip(staging, zip_path)
+    verify_archive_manifest(zip_path, target_platform)
 
     notes = args.notes
     if args.notes_file:
