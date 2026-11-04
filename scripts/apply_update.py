@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import argparse
+import hashlib
 import json
 import os
 import shutil
@@ -64,6 +65,42 @@ def find_payload_root(extract_dir: Path) -> Path:
         if (child / "app" / "gui.py").exists():
             return child
     raise RuntimeError("Update package does not contain app/gui.py")
+
+
+def current_platform() -> str:
+    return "windows" if os.name == "nt" else "macos"
+
+
+def file_sha256(path: Path) -> str:
+    digest = hashlib.sha256()
+    with path.open("rb") as handle:
+        for chunk in iter(lambda: handle.read(1024 * 1024), b""):
+            digest.update(chunk)
+    return digest.hexdigest()
+
+
+def load_and_validate_payload(extract_dir: Path) -> tuple[Path, dict]:
+    payload = find_payload_root(extract_dir)
+    manifest_path = payload / "update-manifest.json"
+    if not manifest_path.is_file():
+        raise RuntimeError("Update package is missing update-manifest.json")
+    manifest = json.loads(manifest_path.read_text(encoding="utf-8"))
+    if manifest.get("platform") != current_platform():
+        raise RuntimeError("Update package platform does not match this computer")
+    managed = manifest.get("managed") or {}
+    for relative in manifest.get("required_entrypoints") or ():
+        if relative not in managed or not (payload / relative).is_file():
+            raise RuntimeError(f"Update package is missing required file: {relative}")
+    for relative, expected in managed.items():
+        path = payload / relative
+        if not path.is_file() or file_sha256(path) != expected:
+            raise RuntimeError(f"Update package digest mismatch: {relative}")
+    return payload, manifest
+
+
+def replace_path(src: Path, dst: Path) -> None:
+    dst.parent.mkdir(parents=True, exist_ok=True)
+    os.replace(src, dst)
 
 
 def copy_tree(src: Path, dst: Path) -> None:
@@ -165,32 +202,40 @@ def apply_update(zip_path: Path, target: Path, version: str, wait: float) -> Pat
             shutil.rmtree(extract_dir)
         extract_dir.mkdir(parents=True, exist_ok=True)
         safe_extract(zip_path, extract_dir)
-        payload = find_payload_root(extract_dir)
+        payload, manifest = load_and_validate_payload(extract_dir)
         log(handle, f"Payload: {payload}")
-
-        backup_user_config(target, backup_dir, handle)
-
-        for dirname in COPY_DIRS:
-            src = payload / dirname
-            if not src.exists():
-                continue
-            if dirname == "TTS试听":
-                merge_tree(src, target / dirname)
-            else:
-                copy_tree(src, target / dirname)
-            log(handle, f"Updated {dirname}/")
-
-        for filename in COPY_FILES:
-            src = payload / filename
-            if not src.exists():
-                continue
-            copy_file(src, target / filename)
-            log(handle, f"Updated {filename}")
-
-        copy_data_defaults(payload, target, handle)
-        chmod_commands(target)
-        write_update_marker(target, version, backup_dir)
-        log(handle, "Update complete. User data was preserved.")
+        transaction = updates_dir / f"transaction_{version}_{timestamp}"
+        staged = transaction / "staged"
+        rollback = transaction / "rollback"
+        journal: list[tuple[Path, Path, Path]] = []
+        try:
+            for relative in manifest["managed"]:
+                src = payload / relative
+                dst = target / relative
+                staged_path = staged / relative
+                copy_file(src, staged_path)
+                old_path = rollback / relative
+                if dst.exists():
+                    replace_path(dst, old_path)
+                journal.append((dst, old_path, staged_path))
+                replace_path(staged_path, dst)
+            for relative, expected in manifest["managed"].items():
+                if file_sha256(target / relative) != expected:
+                    raise RuntimeError(f"Post-install digest mismatch: {relative}")
+            chmod_commands(target)
+            write_update_marker(target, version, backup_dir)
+            log(handle, "Update complete. User data was preserved.")
+        except Exception:
+            for dst, old_path, _staged_path in reversed(journal):
+                if dst.exists():
+                    if dst.is_dir():
+                        shutil.rmtree(dst)
+                    else:
+                        dst.unlink()
+                if old_path.exists():
+                    replace_path(old_path, dst)
+            log(handle, "ROLLBACK COMPLETE")
+            raise
     return log_path
 
 
