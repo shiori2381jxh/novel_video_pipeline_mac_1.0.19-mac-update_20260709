@@ -105,6 +105,11 @@ def replace_path(src: Path, dst: Path) -> None:
     os.replace(src, dst)
 
 
+def is_protected_relative_path(relative: str) -> bool:
+    parts = Path(relative).parts
+    return len(parts) > 1 and parts[0] == "data" and parts[1] in PROTECTED_DATA_ITEMS
+
+
 def copy_tree(src: Path, dst: Path) -> None:
     if dst.exists():
         shutil.rmtree(dst)
@@ -212,6 +217,8 @@ def apply_update(zip_path: Path, target: Path, version: str, wait: float) -> Pat
         journal: list[tuple[Path, Path, Path]] = []
         try:
             for relative in manifest["managed"]:
+                if is_protected_relative_path(relative):
+                    continue
                 src = payload / relative
                 dst = target / relative
                 staged_path = staged / relative
@@ -222,6 +229,8 @@ def apply_update(zip_path: Path, target: Path, version: str, wait: float) -> Pat
                 journal.append((dst, old_path, staged_path))
                 replace_path(staged_path, dst)
             for relative, expected in manifest["managed"].items():
+                if is_protected_relative_path(relative):
+                    continue
                 if file_sha256(target / relative) != expected:
                     raise RuntimeError(f"Post-install digest mismatch: {relative}")
             chmod_commands(target)

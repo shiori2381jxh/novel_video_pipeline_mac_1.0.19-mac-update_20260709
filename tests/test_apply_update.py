@@ -20,6 +20,8 @@ def _make_install(root):
     (root / "启动.bat").write_text("@echo off\n", encoding="utf-8")
     (root / ".venv").mkdir()
     (root / ".venv/pyvenv.cfg").write_text("home = preserved\n", encoding="utf-8")
+    (root / "data").mkdir()
+    (root / "data/settings.json").write_text('{"machine": "local"}\n', encoding="utf-8")
     return root
 
 
@@ -31,6 +33,8 @@ def _make_zip(root, *, include_gui=True):
     (payload / "scripts").mkdir()
     (payload / "scripts/apply_update.py").write_text("# new\n", encoding="utf-8")
     (payload / "requirements.txt").write_text("new\n", encoding="utf-8")
+    (payload / "data").mkdir()
+    (payload / "data/settings.json").write_text('{"machine": "release"}\n', encoding="utf-8")
     managed = {str(path.relative_to(payload)).replace("\\", "/"): _sha256(path)
                for path in payload.rglob("*") if path.is_file()}
     manifest = {"platform": apply_update.current_platform(), "managed": managed,
@@ -82,6 +86,7 @@ def test_update_preserves_virtual_environment_config(tmp_path):
     apply_update.apply_update(_make_zip(tmp_path), target, "1.2.0", wait=0)
 
     assert (target / ".venv/pyvenv.cfg").read_bytes() == before
+    assert (target / "data/settings.json").read_text(encoding="utf-8") == '{"machine": "local"}\n'
 
 
 def test_wrong_platform_package_is_rejected_before_write(tmp_path, monkeypatch):
