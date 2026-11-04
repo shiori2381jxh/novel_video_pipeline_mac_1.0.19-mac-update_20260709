@@ -15,7 +15,7 @@ from typing import Any
 from urllib.parse import quote, urljoin
 
 import httpx
-from selectolax.parser import HTMLParser, Node
+from selectolax.lexbor import LexborHTMLParser as HTMLParser, LexborNode as Node
 
 from .base import BookSearchResult, Novel, NovelChapter
 

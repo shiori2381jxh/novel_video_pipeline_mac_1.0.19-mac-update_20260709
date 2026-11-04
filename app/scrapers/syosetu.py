@@ -8,7 +8,7 @@
 import re
 import time
 import httpx
-from selectolax.parser import HTMLParser
+from selectolax.lexbor import LexborHTMLParser as HTMLParser
 
 from .base import BookSearchResult, Novel, NovelChapter
 
