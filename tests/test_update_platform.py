@@ -20,6 +20,16 @@ def test_windows_shortcut_uses_installed_launcher(tmp_path):
     assert "$ErrorActionPreference = 'Stop'" in script
 
 
+def test_windows_shortcut_is_created_for_a_unicode_launcher_path(tmp_path):
+    app_root = tmp_path / "安装目录"
+    app_root.mkdir()
+    (app_root / "启动.bat").write_text("@echo off\n", encoding="utf-8")
+
+    shortcut = update_platform.ensure_windows_desktop_shortcut(app_root, tmp_path / "Desktop")
+
+    assert shortcut.is_file()
+
+
 def test_macos_entrypoint_must_be_executable(tmp_path, monkeypatch):
     command = tmp_path / "Open_GUI.command"
     command.write_text("#!/bin/sh\n", encoding="utf-8")
