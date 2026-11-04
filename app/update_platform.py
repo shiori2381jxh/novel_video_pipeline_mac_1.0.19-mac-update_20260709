@@ -24,6 +24,7 @@ def ensure_windows_desktop_shortcut(
     launcher = app_root / "启动.bat"
     if not launcher.is_file():
         raise RuntimeError(f"Windows launcher is missing: {launcher}")
+    command_shell = Path(os.environ.get("COMSPEC") or r"C:\Windows\System32\cmd.exe")
 
     def powershell_literal(path: Path) -> str:
         return str(path).replace("'", "''")
@@ -32,7 +33,8 @@ def ensure_windows_desktop_shortcut(
         "$ErrorActionPreference = 'Stop'; "
         "$shell = New-Object -ComObject WScript.Shell; "
         f"$link = $shell.CreateShortcut('{powershell_literal(shortcut)}'); "
-        f"$link.TargetPath = '{powershell_literal(launcher)}'; "
+        f"$link.TargetPath = '{powershell_literal(command_shell)}'; "
+        f"$link.Arguments = '{powershell_literal(f'/d /c ""{launcher}""')}'; "
         f"$link.WorkingDirectory = '{powershell_literal(app_root)}'; $link.Save()"
     )
     encoded_script = base64.b64encode(script.encode("utf-16le")).decode("ascii")
