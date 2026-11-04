@@ -1,34 +1,66 @@
 """Platform actions performed only after a verified update transaction."""
 from __future__ import annotations
 
+import base64
+import os
 import subprocess
 from pathlib import Path
-from typing import Callable
+from typing import Callable, Sequence
 
 
 def current_platform() -> str:
-    import os
-
     return "windows" if os.name == "nt" else "macos"
 
 
 def ensure_windows_desktop_shortcut(
-    app_root: Path, desktop: Path | None = None, *, runner: Callable[[str], object] | None = None
+    app_root: Path,
+    desktop: Path | None = None,
+    *,
+    runner: Callable[[Sequence[str]], object] | None = None,
 ) -> Path:
     desktop = desktop or Path.home() / "Desktop"
+    desktop.mkdir(parents=True, exist_ok=True)
     shortcut = desktop / "Novel Video Pipeline.lnk"
     launcher = app_root / "启动.bat"
     if not launcher.is_file():
         raise RuntimeError(f"Windows launcher is missing: {launcher}")
+
+    def powershell_literal(path: Path) -> str:
+        return str(path).replace("'", "''")
+
     script = (
         "$ErrorActionPreference = 'Stop'; "
         "$shell = New-Object -ComObject WScript.Shell; "
-        f"$link = $shell.CreateShortcut('{shortcut}'); "
-        f"$link.TargetPath = '{launcher}'; "
-        f"$link.WorkingDirectory = '{app_root}'; $link.Save()"
+        f"$link = $shell.CreateShortcut('{powershell_literal(shortcut)}'); "
+        f"$link.TargetPath = '{powershell_literal(launcher)}'; "
+        f"$link.WorkingDirectory = '{powershell_literal(app_root)}'; $link.Save()"
     )
+    encoded_script = base64.b64encode(script.encode("utf-16le")).decode("ascii")
+    command = ["powershell", "-NoProfile", "-EncodedCommand", encoded_script]
     if runner is not None:
-        runner(script)
+        runner(command)
     else:
-        subprocess.run(["powershell", "-NoProfile", "-Command", script], check=True)
+        subprocess.run(command, check=True)
     return shortcut
+
+
+def is_executable(path: Path) -> bool:
+    return bool(path.stat().st_mode & 0o111)
+
+
+def verify_platform_entrypoint(app_root: Path, platform: str | None = None) -> None:
+    """Confirm the platform launcher survived the update before reporting success."""
+    platform = platform or current_platform()
+    if platform == "windows":
+        launcher = app_root / "启动.bat"
+        if not launcher.is_file():
+            raise RuntimeError(f"Windows launcher is missing: {launcher}")
+        return
+    if platform == "macos":
+        launcher = app_root / "Open_GUI.command"
+        if not launcher.is_file():
+            raise RuntimeError(f"macOS launcher is missing: {launcher}")
+        if not is_executable(launcher):
+            raise RuntimeError(f"macOS launcher is not executable: {launcher}")
+        return
+    raise RuntimeError(f"Unsupported update platform: {platform}")

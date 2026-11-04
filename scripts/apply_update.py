@@ -13,7 +13,7 @@ import time
 import zipfile
 from pathlib import Path
 
-from app.update_platform import ensure_windows_desktop_shortcut
+from app.update_platform import ensure_windows_desktop_shortcut, verify_platform_entrypoint
 
 
 COPY_DIRS = ("app", "assets", "docs", "scripts", "prompts", "vendor", "TTS试听")
@@ -42,6 +42,8 @@ PROTECTED_DATA_ITEMS = (
     "chrome_debug_profiles",
     "updates",
 )
+
+
 def log(handle, message: str) -> None:
     text = str(message)
     print(text, flush=True)
@@ -103,6 +105,61 @@ def load_and_validate_payload(extract_dir: Path) -> tuple[Path, dict]:
 def replace_path(src: Path, dst: Path) -> None:
     dst.parent.mkdir(parents=True, exist_ok=True)
     os.replace(src, dst)
+
+
+def write_journal(path: Path, *, status: str, entries: list[dict]) -> None:
+    """Atomically persist enough state to restore a process interrupted mid-update."""
+    data = {"schema_version": 1, "status": status, "entries": entries}
+    path.parent.mkdir(parents=True, exist_ok=True)
+    temporary = path.with_suffix(".tmp")
+    temporary.write_text(json.dumps(data, ensure_ascii=False, indent=2), encoding="utf-8")
+    os.replace(temporary, path)
+
+
+def remove_file(path: Path) -> None:
+    if path.is_file() or path.is_symlink():
+        path.unlink()
+    elif path.exists():
+        raise RuntimeError(f"Transaction expected a file but found a directory: {path}")
+
+
+def rollback_transaction(target: Path, transaction: Path, entries: list[dict]) -> None:
+    """Restore the pre-update file set from a durable transaction journal."""
+    for entry in reversed(entries):
+        relative = entry["relative"]
+        dst = target / relative
+        original = transaction / "rollback" / relative
+        staged = transaction / "staged" / relative
+        if original.is_file():
+            remove_file(dst)
+            replace_path(original, dst)
+        elif not entry.get("had_original", False) and not staged.exists():
+            # The staged file was already moved into place, so remove the file
+            # that did not exist before the interrupted transaction.
+            remove_file(dst)
+    write_journal(transaction / "journal.json", status="rollback_complete", entries=entries)
+
+
+def recover_interrupted_transactions(target: Path, handle=None) -> None:
+    """Recover any prior transaction that stopped before it reached completion."""
+    updates_dir = target / "data" / "updates"
+    if not updates_dir.is_dir():
+        return
+    for transaction in sorted(updates_dir.glob("transaction_*")):
+        journal_path = transaction / "journal.json"
+        if not journal_path.is_file():
+            continue
+        try:
+            journal = json.loads(journal_path.read_text(encoding="utf-8"))
+            status = journal.get("status")
+            entries = journal.get("entries")
+            if status != "in_progress" or not isinstance(entries, list):
+                continue
+            rollback_transaction(target, transaction, entries)
+            if handle is not None:
+                log(handle, f"Recovered interrupted transaction: {transaction.name}")
+        except (OSError, ValueError, KeyError, TypeError) as exc:
+            raise RuntimeError(f"Could not recover interrupted update transaction: {transaction}") from exc
 
 
 def is_protected_relative_path(relative: str) -> bool:
@@ -190,14 +247,11 @@ def write_update_marker(target: Path, version: str, backup_dir: Path) -> None:
 def apply_update(zip_path: Path, target: Path, version: str, wait: float) -> Path:
     if wait > 0:
         time.sleep(wait)
-    if not (target / "app" / "gui.py").exists():
-        raise RuntimeError(f"Target does not look like the app root: {target}")
     zip_path = zip_path.resolve()
     target = target.resolve()
     timestamp = time.strftime("%Y%m%d_%H%M%S")
     updates_dir = target / "data" / "updates"
     extract_dir = updates_dir / f"apply_extract_{version}_{timestamp}"
-    backup_dir = target / "data" / "backups" / f"pre_update_{version}_{timestamp}"
     log_path = updates_dir / f"apply_update_{version}_{timestamp}.log"
     updates_dir.mkdir(parents=True, exist_ok=True)
 
@@ -205,6 +259,9 @@ def apply_update(zip_path: Path, target: Path, version: str, wait: float) -> Pat
         log(handle, f"Applying update {version}")
         log(handle, f"Zip: {zip_path}")
         log(handle, f"Target: {target}")
+        recover_interrupted_transactions(target, handle)
+        if not (target / "app" / "gui.py").exists():
+            raise RuntimeError(f"Target does not look like the app root: {target}")
         if extract_dir.exists():
             shutil.rmtree(extract_dir)
         extract_dir.mkdir(parents=True, exist_ok=True)
@@ -214,7 +271,11 @@ def apply_update(zip_path: Path, target: Path, version: str, wait: float) -> Pat
         transaction = updates_dir / f"transaction_{version}_{timestamp}"
         staged = transaction / "staged"
         rollback = transaction / "rollback"
-        journal: list[tuple[Path, Path, Path]] = []
+        journal_path = transaction / "journal.json"
+        journal: list[dict] = []
+        venv_config = target / ".venv" / "pyvenv.cfg"
+        venv_digest = file_sha256(venv_config) if venv_config.is_file() else ""
+        write_journal(journal_path, status="in_progress", entries=journal)
         try:
             for relative in manifest["managed"]:
                 if is_protected_relative_path(relative):
@@ -224,29 +285,29 @@ def apply_update(zip_path: Path, target: Path, version: str, wait: float) -> Pat
                 staged_path = staged / relative
                 copy_file(src, staged_path)
                 old_path = rollback / relative
-                if dst.exists():
+                entry = {"relative": relative, "had_original": dst.exists()}
+                journal.append(entry)
+                write_journal(journal_path, status="in_progress", entries=journal)
+                if entry["had_original"]:
                     replace_path(dst, old_path)
-                journal.append((dst, old_path, staged_path))
                 replace_path(staged_path, dst)
             for relative, expected in manifest["managed"].items():
                 if is_protected_relative_path(relative):
                     continue
                 if file_sha256(target / relative) != expected:
                     raise RuntimeError(f"Post-install digest mismatch: {relative}")
+            if venv_digest and file_sha256(venv_config) != venv_digest:
+                raise RuntimeError("Virtual environment configuration changed during update")
             chmod_commands(target)
-            if current_platform() == "windows":
+            platform = current_platform()
+            verify_platform_entrypoint(target, platform)
+            if platform == "windows":
                 ensure_windows_desktop_shortcut(target)
-            write_update_marker(target, version, backup_dir)
+            write_update_marker(target, version, rollback)
+            write_journal(journal_path, status="complete", entries=journal)
             log(handle, "Update complete. User data was preserved.")
         except Exception:
-            for dst, old_path, _staged_path in reversed(journal):
-                if dst.exists():
-                    if dst.is_dir():
-                        shutil.rmtree(dst)
-                    else:
-                        dst.unlink()
-                if old_path.exists():
-                    replace_path(old_path, dst)
+            rollback_transaction(target, transaction, journal)
             log(handle, "ROLLBACK COMPLETE")
             raise
     return log_path

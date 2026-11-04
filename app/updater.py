@@ -18,6 +18,7 @@ from dataclasses import dataclass
 from pathlib import Path
 from typing import Any, Callable
 
+from .update_platform import current_platform
 from .version import VERSION
 
 
@@ -128,7 +129,44 @@ def download_update(info: UpdateInfo, progress: Callable[[int, int], None] | Non
     return out
 
 
+def validate_update_archive(zip_path: Path) -> None:
+    """Reject a wrong or incomplete release before closing the GUI to update."""
+    try:
+        with zipfile.ZipFile(zip_path, "r") as zf:
+            manifest_members = [name for name in zf.namelist() if name.endswith("update-manifest.json")]
+            if len(manifest_members) != 1:
+                raise UpdateError("更新包缺少唯一的完整性清单")
+            manifest_member = manifest_members[0]
+            prefix = manifest_member[: -len("update-manifest.json")]
+            try:
+                manifest = json.loads(zf.read(manifest_member).decode("utf-8"))
+            except (UnicodeDecodeError, json.JSONDecodeError) as exc:
+                raise UpdateError("更新包完整性清单无效") from exc
+            if manifest.get("platform") != current_platform():
+                raise UpdateError("更新包平台与当前电脑不匹配")
+            managed = manifest.get("managed")
+            if not isinstance(managed, dict):
+                raise UpdateError("更新包完整性清单缺少文件摘要")
+            required = manifest.get("required_entrypoints")
+            if not isinstance(required, list):
+                raise UpdateError("更新包完整性清单缺少启动文件列表")
+            members = set(zf.namelist())
+            for relative in required:
+                if relative not in managed or f"{prefix}{relative}" not in members:
+                    raise UpdateError(f"更新包缺少必需文件：{relative}")
+            for relative, expected_digest in managed.items():
+                member = f"{prefix}{relative}"
+                if member not in members:
+                    raise UpdateError(f"更新包缺少文件：{relative}")
+                actual_digest = hashlib.sha256(zf.read(member)).hexdigest()
+                if actual_digest != expected_digest:
+                    raise UpdateError(f"更新包文件校验失败：{relative}")
+    except zipfile.BadZipFile as exc:
+        raise UpdateError("更新包不是有效 zip 文件") from exc
+
+
 def extract_update(zip_path: Path, version: str) -> Path:
+    validate_update_archive(zip_path)
     extract_dir = app_root() / "data" / "updates" / f"extracted_{version}"
     if extract_dir.exists():
         shutil.rmtree(extract_dir)
@@ -151,6 +189,7 @@ def _safe_extract(zf: zipfile.ZipFile, target: Path) -> None:
 
 
 def launch_update(zip_path: Path, version: str, target_dir: Path | None = None) -> None:
+    validate_update_archive(zip_path)
     target = target_dir or app_root()
     script = target / "scripts" / "apply_update.py"
     if script.exists():

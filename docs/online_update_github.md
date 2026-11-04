@@ -74,6 +74,10 @@ dist/latest.json
 `version`、`source_commit` 和 `gui_sha256` 必须一致，每个最新 Release 必须同时上传
 这四个文件，避免某个平台断更。
 
+每个 ZIP 内还必须有 `update-manifest.json`。构建脚本会在打包后重新读取 ZIP，核对
+平台、启动入口和每个受管理文件的 SHA-256；任一文件缺失或内容不一致时构建会失败，
+不能发布。
+
 `latest.json` 结构：
 
 ```json
@@ -111,19 +115,21 @@ dist/latest.json
 - `data/chrome_debug_profiles/`
 - `.venv/`
 
-更新前会自动备份：
-
-```text
-data/backups/pre_update_<version>_<time>/settings.json
-data/backups/pre_update_<version>_<time>/profiles/
-```
+更新器会先校验 ZIP 内的 `update-manifest.json`、当前系统平台和全部文件摘要，再把每个
+待替换文件放进同一笔事务：原文件移到事务回滚目录后才安装新文件。任何一步失败，或下次
+启动发现上次中断，都会恢复原文件；只有完整性检查、macOS 启动命令检查或 Windows 桌面
+快捷方式创建都通过，才会记录“更新完成”。`.venv/pyvenv.cfg` 在更新前后也会校验不变。
 
 更新后会写：
 
 ```text
 data/updates/last_update.json
 data/updates/apply_update_<version>_<time>.log
+data/updates/transaction_<version>_<time>/journal.json
 ```
+
+Windows 成功更新后会创建或刷新桌面上的 `Novel Video Pipeline.lnk`，目标是安装目录中
+的 `启动.bat`。macOS 成功更新后会确认 `Open_GUI.command` 存在且具有可执行权限。
 
 ## 发布包脱敏规则
 
@@ -153,7 +159,8 @@ data/updates/apply_update_<version>_<time>.log
 ```bash
 python3 -m py_compile app/config.py app/gui.py app/updater.py app/update_tab.py scripts/apply_update.py scripts/build_release_package.py
 python3 -m compileall app
-python3 scripts/build_release_package.py --repo 1951779219/novel_video_pipeline_mac_release
+python3 -m pytest -q
+python3 scripts/build_release_package.py --platform all --repo shiori2381jxh/novel_video_pipeline_mac_1.0.19-mac-update_20260709
 ```
 
 检查包内是否泄露密钥：

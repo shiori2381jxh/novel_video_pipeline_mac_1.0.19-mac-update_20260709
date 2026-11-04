@@ -59,4 +59,6 @@ PowerShell 中设置 `NOVEL_VIDEO_DOWNLOAD_READ_TIMEOUT`、
 也会直接启动，不会误报为首次安装。
 
 在线更新会保护 `data\settings.json`、`data\profiles`、任务、项目、浏览器登录目录和
-本机运行缓存。发布前同样禁止把这些本机数据放进发行包。
+本机运行缓存；也不会修改 `.venv\pyvenv.cfg`。更新包会先校验平台和全部文件摘要，
+更新中出错会自动回滚；成功后会刷新桌面上的 `Novel Video Pipeline.lnk`，可直接从桌面启动。
+发布前同样禁止把这些本机数据放进发行包。

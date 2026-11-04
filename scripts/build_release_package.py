@@ -47,12 +47,13 @@ MANIFEST_NAME = "update-manifest.json"
 def required_entrypoints(target_platform: str) -> list[str]:
     if target_platform not in PLATFORM_COPY_FILES:
         raise RuntimeError(f"Unsupported release platform: {target_platform}")
-    return [
+    required = [
         "app/gui.py",
         "scripts/apply_update.py",
-        "requirements.txt",
+        *COMMON_COPY_FILES,
         *PLATFORM_COPY_FILES[target_platform],
     ]
+    return list(dict.fromkeys(required))
 
 
 def version() -> str:

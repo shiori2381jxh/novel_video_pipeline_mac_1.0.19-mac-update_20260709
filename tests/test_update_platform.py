@@ -1,3 +1,5 @@
+import base64
+
 from app import update_platform
 
 
@@ -12,5 +14,23 @@ def test_windows_shortcut_uses_installed_launcher(tmp_path):
     )
 
     assert shortcut == tmp_path / "Desktop" / "Novel Video Pipeline.lnk"
-    assert calls and str(app_root / "启动.bat") in calls[0]
-    assert "$ErrorActionPreference = 'Stop'" in calls[0]
+    assert calls and calls[0][:3] == ["powershell", "-NoProfile", "-EncodedCommand"]
+    script = base64.b64decode(calls[0][3]).decode("utf-16le")
+    assert str(app_root / "启动.bat") in script
+    assert "$ErrorActionPreference = 'Stop'" in script
+
+
+def test_macos_entrypoint_must_be_executable(tmp_path, monkeypatch):
+    command = tmp_path / "Open_GUI.command"
+    command.write_text("#!/bin/sh\n", encoding="utf-8")
+    monkeypatch.setattr(update_platform, "is_executable", lambda _: False)
+
+    try:
+        update_platform.verify_platform_entrypoint(tmp_path, "macos")
+    except RuntimeError as exc:
+        assert "executable" in str(exc)
+    else:
+        raise AssertionError("A non-executable macOS launcher must be rejected")
+
+    monkeypatch.setattr(update_platform, "is_executable", lambda _: True)
+    update_platform.verify_platform_entrypoint(tmp_path, "macos")

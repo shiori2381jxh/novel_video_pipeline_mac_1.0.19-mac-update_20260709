@@ -38,6 +38,18 @@ def test_manifest_creation_rejects_missing_required_entrypoint(tmp_path):
         )
 
 
+def test_manifest_creation_rejects_missing_common_root_file(tmp_path):
+    payload = tmp_path / "payload"
+    _write_required_payload(payload)
+    # README is a supported root-level release file, not optional metadata.
+    (payload / "README.md").unlink()
+
+    with pytest.raises(RuntimeError, match="README.md"):
+        build_release_package.create_update_manifest(
+            payload, version="1.2.0", platform="windows", source_commit="abc123"
+        )
+
+
 def test_archive_verification_rejects_digest_mismatch(tmp_path):
     payload = tmp_path / "payload"
     _write_required_payload(payload)

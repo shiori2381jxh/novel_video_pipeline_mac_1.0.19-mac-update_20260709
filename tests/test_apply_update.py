@@ -7,6 +7,12 @@ import pytest
 from scripts import apply_update
 
 
+@pytest.fixture(autouse=True)
+def no_real_desktop_shortcut(monkeypatch):
+    """Keep update tests from creating a shortcut on the developer's desktop."""
+    monkeypatch.setattr(apply_update, "ensure_windows_desktop_shortcut", lambda root: None)
+
+
 def _sha256(path):
     return hashlib.sha256(path.read_bytes()).hexdigest()
 
@@ -77,6 +83,31 @@ def test_transaction_failure_rolls_back_replaced_files(tmp_path, monkeypatch):
         apply_update.apply_update(archive, target, "1.2.0", wait=0)
 
     assert (target / "app/gui.py").read_bytes() == old_gui
+
+
+def test_recovers_an_interrupted_transaction_before_a_future_update(tmp_path):
+    target = _make_install(tmp_path / "installed")
+    old_gui = (target / "app/gui.py").read_bytes()
+    transaction = target / "data/updates/transaction_interrupted"
+    rollback_gui = transaction / "rollback/app/gui.py"
+    rollback_gui.parent.mkdir(parents=True)
+    rollback_gui.write_bytes(old_gui)
+    (target / "app/gui.py").write_text("PARTIAL_GUI = True\n", encoding="utf-8")
+    (transaction / "journal.json").write_text(
+        json.dumps(
+            {
+                "status": "in_progress",
+                "entries": [{"relative": "app/gui.py", "had_original": True}],
+            }
+        ),
+        encoding="utf-8",
+    )
+
+    apply_update.recover_interrupted_transactions(target)
+
+    assert (target / "app/gui.py").read_bytes() == old_gui
+    journal = json.loads((transaction / "journal.json").read_text(encoding="utf-8"))
+    assert journal["status"] == "rollback_complete"
 
 
 def test_update_preserves_virtual_environment_config(tmp_path):
