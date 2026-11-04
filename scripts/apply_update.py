@@ -13,6 +13,8 @@ import time
 import zipfile
 from pathlib import Path
 
+from app.update_platform import ensure_windows_desktop_shortcut
+
 
 COPY_DIRS = ("app", "assets", "docs", "scripts", "prompts", "vendor", "TTS试听")
 COPY_FILES = (
@@ -223,6 +225,8 @@ def apply_update(zip_path: Path, target: Path, version: str, wait: float) -> Pat
                 if file_sha256(target / relative) != expected:
                     raise RuntimeError(f"Post-install digest mismatch: {relative}")
             chmod_commands(target)
+            if current_platform() == "windows":
+                ensure_windows_desktop_shortcut(target)
             write_update_marker(target, version, backup_dir)
             log(handle, "Update complete. User data was preserved.")
         except Exception:

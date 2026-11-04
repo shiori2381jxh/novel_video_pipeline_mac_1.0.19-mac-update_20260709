@@ -17,6 +17,9 @@ def _make_install(root):
     (root / "scripts").mkdir()
     (root / "scripts/apply_update.py").write_text("# old\n", encoding="utf-8")
     (root / "requirements.txt").write_text("old\n", encoding="utf-8")
+    (root / "启动.bat").write_text("@echo off\n", encoding="utf-8")
+    (root / ".venv").mkdir()
+    (root / ".venv/pyvenv.cfg").write_text("home = preserved\n", encoding="utf-8")
     return root
 
 
@@ -70,3 +73,31 @@ def test_transaction_failure_rolls_back_replaced_files(tmp_path, monkeypatch):
         apply_update.apply_update(archive, target, "1.2.0", wait=0)
 
     assert (target / "app/gui.py").read_bytes() == old_gui
+
+
+def test_update_preserves_virtual_environment_config(tmp_path):
+    target = _make_install(tmp_path / "installed")
+    before = (target / ".venv/pyvenv.cfg").read_bytes()
+
+    apply_update.apply_update(_make_zip(tmp_path), target, "1.2.0", wait=0)
+
+    assert (target / ".venv/pyvenv.cfg").read_bytes() == before
+
+
+def test_wrong_platform_package_is_rejected_before_write(tmp_path, monkeypatch):
+    target = _make_install(tmp_path / "installed")
+    archive = _make_zip(tmp_path)
+    monkeypatch.setattr(apply_update, "current_platform", lambda: "macos")
+
+    with pytest.raises(RuntimeError, match="platform"):
+        apply_update.apply_update(archive, target, "1.2.0", wait=0)
+
+
+def test_successful_windows_update_creates_desktop_shortcut(tmp_path, monkeypatch):
+    target = _make_install(tmp_path / "installed")
+    calls = []
+    monkeypatch.setattr(apply_update, "ensure_windows_desktop_shortcut", lambda root: calls.append(root))
+
+    apply_update.apply_update(_make_zip(tmp_path), target, "1.2.0", wait=0)
+
+    assert calls == [target]
