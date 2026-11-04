@@ -21,6 +21,7 @@ def ensure_windows_desktop_shortcut(
     if not launcher.is_file():
         raise RuntimeError(f"Windows launcher is missing: {launcher}")
     script = (
+        "$ErrorActionPreference = 'Stop'; "
         "$shell = New-Object -ComObject WScript.Shell; "
         f"$link = $shell.CreateShortcut('{shortcut}'); "
         f"$link.TargetPath = '{launcher}'; "

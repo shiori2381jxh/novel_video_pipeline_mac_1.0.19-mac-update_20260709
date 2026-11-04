@@ -13,3 +13,4 @@ def test_windows_shortcut_uses_installed_launcher(tmp_path):
 
     assert shortcut == tmp_path / "Desktop" / "Novel Video Pipeline.lnk"
     assert calls and str(app_root / "启动.bat") in calls[0]
+    assert "$ErrorActionPreference = 'Stop'" in calls[0]
