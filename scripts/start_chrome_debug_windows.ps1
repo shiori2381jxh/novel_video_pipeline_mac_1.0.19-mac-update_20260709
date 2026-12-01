@@ -15,6 +15,16 @@ $candidates = @(
 $Browser = $candidates | Where-Object { $_ -and (Test-Path $_) } | Select-Object -First 1
 
 if (-not $Browser) {
+    $bundledRoot = Join-Path $ProjectRoot "runtime\playwright-browsers"
+    $bundledBrowser = Get-ChildItem -Path (Join-Path $bundledRoot "chromium-*\chrome-win64\chrome.exe") -File -ErrorAction SilentlyContinue |
+        Sort-Object FullName -Descending |
+        Select-Object -First 1
+    if ($bundledBrowser) {
+        $Browser = $bundledBrowser.FullName
+    }
+}
+
+if (-not $Browser) {
     $VenvPython = Join-Path $ProjectRoot ".venv\Scripts\python.exe"
     if (-not (Test-Path $VenvPython)) {
         & (Join-Path $PSScriptRoot "setup_windows.ps1")
@@ -25,17 +35,17 @@ if (-not $Browser) {
 }
 
 if (-not $Browser -or -not (Test-Path $Browser)) {
-    throw "找不到 Chrome、Edge 或 Playwright Chromium。请先运行 Install_Windows_Dependencies.bat。"
+    throw "Browser not found. Run Install_Windows_Dependencies.bat first."
 }
 
-$Profile = Join-Path $ProjectRoot "data\chrome_debug_profile"
-New-Item -ItemType Directory -Force -Path $Profile | Out-Null
+$userDataDir = Join-Path $ProjectRoot "data\chrome_debug_profile"
+New-Item -ItemType Directory -Force -Path $userDataDir | Out-Null
 Write-Host "[browser] $Browser"
-Write-Host "[profile] $Profile"
+Write-Host "[profile] $userDataDir"
 Start-Process -FilePath $Browser -ArgumentList @(
     "--remote-debugging-port=9222",
     "--remote-allow-origins=*",
-    "--user-data-dir=`"$Profile`"",
+    "--user-data-dir=$userDataDir",
     "--no-first-run",
     "--no-default-browser-check",
     "https://studio.youtube.com"

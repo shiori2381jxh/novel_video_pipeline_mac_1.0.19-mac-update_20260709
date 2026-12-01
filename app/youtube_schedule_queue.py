@@ -95,13 +95,21 @@ def update_item(entry_id: str, **updates) -> dict:
 
 
 def next_pending() -> dict | None:
-    """Return the earliest ready item, without allowing a queue overtake."""
+    """Return the earliest queued item that is safe to submit now.
+
+    A ``needs_review`` item represents an earlier upload whose final Studio
+    result is unknown.  It must remain visible for the operator, but it must
+    not freeze every later, explicitly scheduled upload forever.  Only an
+    active submission owns the browser and therefore blocks the queue.
+    """
     for item in load_items():
         state = str(item.get("state") or "queued")
         if state in _TERMINAL_STATES:
             continue
-        if state in _BLOCKING_STATES:
+        if state == "submitting":
             return None
+        if state == "needs_review":
+            continue
         if state == "queued":
             return item
         return None

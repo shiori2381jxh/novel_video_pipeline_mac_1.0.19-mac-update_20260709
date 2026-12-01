@@ -1253,11 +1253,19 @@ class PipelineGUI:
         action_bar = ttk.Frame(toolbar_box)
         action_bar.pack(fill=tk.X)
         ttk.Button(action_bar, text="启动", command=self._start_jobs, style="Primary.TButton").pack(side=tk.LEFT, padx=(0, 6))
-        ttk.Button(action_bar, text="清空已结束任务", command=self._delete_finished_jobs).pack(side=tk.LEFT)
+        ttk.Button(
+            action_bar,
+            text="预备分模式",
+            command=self._prepare_selected_jobs_for_preliminary_scoring,
+        ).pack(side=tk.LEFT)
         ttk.Button(action_bar, text="停止", command=self._stop_jobs).pack(side=tk.LEFT, padx=(6, 0))
         ttk.Button(action_bar, text="停止上传", command=self._stop_all_uploads).pack(side=tk.LEFT, padx=(6, 0))
+        ttk.Button(action_bar, text="取消预约", command=self._cancel_selected_youtube_schedules).pack(side=tk.LEFT, padx=(6, 0))
 
-        cols = ("job_id", "stage", "short", "progress", "worker", "audio", "dictionary", "title", "video", "scheduled_at", "youtube")
+        cols = (
+            "job_id", "stage", "short", "progress", "worker", "audio", "dictionary",
+            "title", "video", "scheduled_at", "channel", "uploaded_at", "youtube",
+        )
         tree_box = ttk.Frame(queue_pane)
         queue_pane.add(toolbar_box, weight=0)
         queue_pane.add(tree_box, weight=1)
@@ -1286,6 +1294,8 @@ class PipelineGUI:
             "title": "标题",
             "video": "视频",
             "scheduled_at": "预约时间",
+            "channel": "上传频道",
+            "uploaded_at": "上传时间",
             "youtube": "YouTube",
         }
         widths = {
@@ -1299,6 +1309,8 @@ class PipelineGUI:
             "title": 130,
             "video": 140,
             "scheduled_at": 92,
+            "channel": 110,
+            "uploaded_at": 112,
             "youtube": 140,
         }
         min_widths = {
@@ -1312,6 +1324,8 @@ class PipelineGUI:
             "title": 60,
             "video": 60,
             "scheduled_at": 72,
+            "channel": 72,
+            "uploaded_at": 82,
             "youtube": 60,
         }
         saved_widths = config.get("job_table_column_widths", {})
@@ -3079,7 +3093,7 @@ class PipelineGUI:
             try:
                 report = ensure_dependencies(scope="full")
             except Exception as exc:
-                self.root.after(0, lambda: self._show_dependency_check_error(exc, silent))
+                self.root.after(0, lambda exc=exc: self._show_dependency_check_error(exc, silent))
                 return
             self.root.after(0, lambda: self._show_dependency_check_result(report, silent))
 
@@ -3121,7 +3135,7 @@ class PipelineGUI:
 
                 info = check_for_update(config)
             except Exception as exc:
-                self.root.after(0, lambda: self._append_probe_log(f"[软件更新] 检查失败：{exc}"))
+                self.root.after(0, lambda exc=exc: self._append_probe_log(f"[软件更新] 检查失败：{exc}"))
                 return
             if info:
                 self.root.after(0, lambda: self._notify_update_available(info))
@@ -3153,7 +3167,7 @@ class PipelineGUI:
             try:
                 changed, result = run_startup_autotune(force=force)
             except Exception as exc:
-                self.root.after(0, lambda: self._show_hardware_autotune_error(exc, silent))
+                self.root.after(0, lambda exc=exc: self._show_hardware_autotune_error(exc, silent))
                 return
             self.root.after(0, lambda: self._show_hardware_autotune_result(changed, result, silent))
 
@@ -3611,36 +3625,24 @@ class PipelineGUI:
         busy = {"selecting": False}
 
         def known_chrome_profiles() -> list[str]:
-            """Return login-profile names already known to this installation.
+            """Offer only Chrome profiles used by this configuration's schemes.
 
-            The field remains editable: a user may still enter a new name before
-            its Chrome data folder exists.  Supplying the known names in a
-            combobox prevents having to remember Account-2 / Account-3 exactly.
+            Old browser directories and other saved configurations must not
+            crowd this picker.  The combobox remains editable for a new Google
+            login (for example kinko2); no login data is deleted here.
             """
-            names = {"Default"}
+            names: set[str] = set()
             for item in profiles:
                 value = str(item.get("chrome_profile") or "").strip()
                 if value:
                     names.add(value)
             try:
-                for configuration_name in config.list_profiles():
-                    try:
-                        _cleaned, settings = config.profile_settings(configuration_name)
-                    except (FileNotFoundError, ValueError):
-                        continue
-                    for item in _parse_upload_profiles(str(settings.get("browser_profiles", "[]") or "[]")):
-                        value = str(item.get("chrome_profile") or "").strip()
-                        if value:
-                            names.add(value)
-            except Exception:
+                current_value = str(chrome_var.get() or "").strip()
+                if current_value:
+                    names.add(current_value)
+            except NameError:
                 pass
-            try:
-                debug_profiles = Path("data/chrome_debug_profiles")
-                if debug_profiles.is_dir():
-                    names.update(path.name for path in debug_profiles.iterdir() if path.is_dir())
-            except OSError:
-                pass
-            return sorted(names, key=lambda value: (value != "Default", value.lower()))
+            return sorted(names, key=str.lower) or ["Default"]
 
         win = tk.Toplevel(self.root)
         win.title("频道上传方案")
@@ -3705,9 +3707,15 @@ class PipelineGUI:
         list_wrap = ttk.Frame(left)
         list_wrap.pack(fill=tk.BOTH, expand=True, pady=(4, 6))
         list_scroll = ttk.Scrollbar(list_wrap, orient=tk.VERTICAL)
-        profile_list = tk.Listbox(list_wrap, height=16, exportselection=False, yscrollcommand=list_scroll.set)
+        list_xscroll = ttk.Scrollbar(list_wrap, orient=tk.HORIZONTAL)
+        profile_list = tk.Listbox(
+            list_wrap, height=16, exportselection=False,
+            yscrollcommand=list_scroll.set, xscrollcommand=list_xscroll.set,
+        )
         list_scroll.configure(command=profile_list.yview)
+        list_xscroll.configure(command=profile_list.xview)
         list_scroll.pack(side=tk.RIGHT, fill=tk.Y)
+        list_xscroll.pack(side=tk.BOTTOM, fill=tk.X)
         profile_list.pack(side=tk.LEFT, fill=tk.BOTH, expand=True)
 
         left_btns = ttk.Frame(left)
@@ -3874,7 +3882,12 @@ class PipelineGUI:
             mode = {"immediate": "直接", "youtube": "油管定时", "script": "脚本定时"}.get(
                 str(profile.get("publish_mode") or "immediate"), "直接"
             )
-            return f"{enabled} | {mode} | {flow} | {profile.get('chrome_profile', 'Default')} | {profile.get('name', '')}"
+            chrome_name = str(profile.get("chrome_profile") or "Default")
+            # Keep the actual Chrome directory unchanged so its Google login
+            # survives; this short label is only for the narrow channel list.
+            if chrome_name == "Channel-Koi-Shitagaki":
+                chrome_name = "kinko1"
+            return f"{profile.get('name', '')} | {chrome_name} | {enabled} | {mode} | {flow}"
 
         def refresh_flow_ui(*_args):
             full = flow_var.get() == "full"
@@ -4038,12 +4051,25 @@ class PipelineGUI:
         def add_profile():
             if not flush(current["idx"]):
                 return
+            # A Google session belongs to the Chrome *profile*, not to a
+            # channel-upload scheme.  New schemes used to get an invented
+            # Account-N profile, which opened a blank Chrome and forced an
+            # unnecessary Google login/verification even when the channel
+            # lived under an account already signed in to the current profile.
+            # Reuse the profile currently being edited; the operator can still
+            # select or type a different Chrome profile when it is genuinely a
+            # separate Google account.
+            current_chrome_profile = str(chrome_var.get() or "").strip()
+            if not current_chrome_profile:
+                current_chrome_profile = str(
+                    config.get("browser_chrome_profile", "Default") or "Default"
+                ).strip() or "Default"
             profiles.append(
                 _normalize_upload_profile(
                     {
                         "name": f"新频道{len(profiles) + 1}",
                         "enabled": True,
-                        "chrome_profile": f"Account-{len(profiles) + 1}",
+                        "chrome_profile": current_chrome_profile,
                         "flow": "simple",
                         "visibility": "PRIVATE",
                         "upload_policy": "BTRA",
@@ -4220,11 +4246,13 @@ class PipelineGUI:
                 return
             profile = profiles[idx]
             chrome_profile = str(profile.get("chrome_profile") or "Default")
+            channel_id = str(profile.get("youtube_channel_id") or "").strip()
+            channel_name = str(profile.get("youtube_channel_name") or profile.get("name") or "").strip()
             set_status(f"正在打开 Chrome 资料：{chrome_profile}", "#9a5b00")
 
             def worker():
                 try:
-                    from app.vendor.stage5_upload_browser import _restart_chrome, read_current_studio_channel
+                    from app.vendor.stage5_upload_browser import _restart_chrome
 
                     def log(line):
                         self.root.after(0, lambda line=line: set_status(str(line), "#555"))
@@ -4233,35 +4261,84 @@ class PipelineGUI:
                     if not ok:
                         self.root.after(0, lambda: set_status(f"打开失败：{chrome_profile}", "red"))
                         return
-                    self.root.after(0, lambda: set_status("请在 Chrome 确认目标频道；正在读取并绑定频道 ID…", "#9a5b00"))
-                    identity = read_current_studio_channel(timeout_seconds=300)
+                    if channel_id:
+                        from app.vendor.stage5_upload_browser import open_bound_studio_channel
+                        if not open_bound_studio_channel(channel_id, channel_name, log):
+                            self.root.after(0, lambda: set_status(
+                                f"无法进入「{channel_name}」。请在新开的 Chrome 登录对应账号，再点此按钮。", "red"
+                            ))
+                            return
+                        self.root.after(0, lambda: set_status(
+                            f"已打开「{channel_name}」。上传前请核对 Studio 显示的频道。", "green"
+                        ))
+                        return
+                    self.root.after(0, lambda: set_status(
+                        "Chrome 已打开。此方案尚未绑定频道，请在 Studio 选好频道，再点“读取当前 Studio 并绑定”。",
+                        "#9a5b00",
+                    ))
+                except Exception as exc:
+                    self.root.after(0, lambda exc=exc: set_status(f"打开失败：{exc}", "red"))
+
+            threading.Thread(target=worker, daemon=True).start()
+
+        def bind_current_studio_channel():
+            """Bind only after the operator has explicitly selected a Studio channel.
+
+            A single Chrome profile can own several brand channels.  Reading it
+            immediately after opening Studio silently captured the previously
+            active channel and made separate upload schemes appear to share one
+            binding.  Keep choosing and saving as two deliberate actions.
+            """
+            selection = profile_list.curselection()
+            idx = int(selection[0]) if selection else current["idx"]
+            if not (0 <= idx < len(profiles)):
+                set_status("请先选择一个频道方案。", "red")
+                return
+            if not flush(current["idx"]):
+                return
+            scheme_name = str(profiles[idx].get("name") or "").strip()
+            chrome_profile = str(profiles[idx].get("chrome_profile") or "Default").strip() or "Default"
+            if not scheme_name:
+                set_status("频道方案名称不能为空。", "red")
+                return
+            set_status("正在读取当前 Studio 频道…", "#9a5b00")
+
+            def worker():
+                try:
+                    from app.vendor.stage5_upload_browser import read_current_studio_channel
+                    identity = read_current_studio_channel(timeout_seconds=30)
 
                     def finish_binding():
-                        if idx >= len(profiles):
-                            set_status("频道列表已变化，请重新打开并绑定。", "red")
+                        target_idx = next(
+                            (i for i, profile in enumerate(profiles)
+                             if str(profile.get("name") or "").strip() == scheme_name),
+                            None,
+                        )
+                        if target_idx is None:
+                            set_status("频道方案已变化，请重新选择后绑定。", "red")
                             return
                         channel_id = str(identity.get("channel_id") or "").strip()
                         channel_name = str(identity.get("channel_name") or "").strip()
                         from app.youtube_channel_bindings import save_binding
-                        save_binding(chrome_profile, str(profiles[idx].get("name") or ""), channel_id, channel_name)
-                        profiles[idx]["youtube_channel_id"] = channel_id
-                        profiles[idx]["youtube_channel_name"] = channel_name
-                        if current["idx"] == idx:
+                        save_binding(chrome_profile, scheme_name, channel_id, channel_name)
+                        profiles[target_idx]["youtube_channel_id"] = channel_id
+                        profiles[target_idx]["youtube_channel_name"] = channel_name
+                        if current["idx"] == target_idx:
                             youtube_channel_id_var.set(channel_id)
                             youtube_channel_name_var.set(channel_name)
-                        if not write_profiles_to_form(idx):
+                        if not write_profiles_to_form(target_idx):
                             return
                         try:
                             self._apply_config_form(save_profile=True)
                         except Exception as exc:
                             set_status(f"绑定已读取但保存失败：{exc}", "red")
                             return
-                        rebuild(idx)
+                        rebuild(target_idx)
                         set_status(f"已绑定：{channel_name}（{channel_id}）", "green")
 
                     self.root.after(0, finish_binding)
                 except Exception as exc:
-                    self.root.after(0, lambda exc=exc: set_status(f"打开失败：{exc}", "red"))
+                    self.root.after(0, lambda exc=exc: set_status(f"读取当前频道失败：{exc}", "red"))
 
             threading.Thread(target=worker, daemon=True).start()
 
@@ -4269,7 +4346,8 @@ class PipelineGUI:
         ttk.Button(left_btns, text="删除", command=delete_profile).pack(side=tk.LEFT, padx=(0, 4))
         ttk.Button(left_btns, text="上移", command=lambda: move_profile(-1)).pack(side=tk.LEFT, padx=(0, 4))
         ttk.Button(left_btns, text="下移", command=lambda: move_profile(1)).pack(side=tk.LEFT)
-        ttk.Button(action_box, text="打开登录并绑定当前 YouTube 频道", command=open_selected_profile).pack(fill=tk.X, pady=(0, 4))
+        ttk.Button(action_box, text="打开 Chrome 并选择频道", command=open_selected_profile).pack(fill=tk.X, pady=(0, 4))
+        ttk.Button(action_box, text="读取当前 Studio 并绑定", command=bind_current_studio_channel).pack(fill=tk.X, pady=(0, 4))
         ttk.Button(action_box, text="设为当前单频道上传", command=use_selected_only).pack(fill=tk.X, pady=(0, 4))
         ttk.Button(action_box, text="顺序上传全部启用频道", command=enable_all_profiles).pack(fill=tk.X)
         schedule_batch_btn.configure(command=open_youtube_batch_schedule)
@@ -5453,11 +5531,15 @@ class PipelineGUI:
         order.extend(column for column in columns if column not in order)
         raw_visible = config.get("job_table_visible_columns", [])
         visible = [column for column in raw_visible if column in order] if isinstance(raw_visible, list) else []
-        # Older saved layouts predate the appointment column.  Insert it at
-        # the expected position without discarding an operator's other order.
+        # Older saved layouts predate the appointment/upload detail columns.
+        # Insert them at the expected position without discarding an
+        # operator's other order.
         for layout in (order, visible):
-            if "scheduled_at" not in layout and "youtube" in layout:
-                layout.insert(layout.index("youtube"), "scheduled_at")
+            if "youtube" not in layout:
+                continue
+            for column in ("scheduled_at", "channel", "uploaded_at"):
+                if column not in layout:
+                    layout.insert(layout.index("youtube"), column)
         # An empty saved value is the default, rather than an intentionally
         # empty table.  The latter would leave no way to operate the queue.
         if not visible:
@@ -6538,6 +6620,12 @@ class PipelineGUI:
             short_offset_minutes,
             ab_test_enabled,
         )
+        # Scheduling is an explicit operator request to submit these videos.
+        # Resume a queue that may have been paused by a previous "stop upload"
+        # action, then start its first item immediately rather than waiting for
+        # the periodic queue poll.
+        self._script_publish_paused = False
+        self._run_youtube_schedule_queue_once()
         self._refresh_jobs()
         messagebox.showinfo(
             "油管内定时已加入队列",
@@ -7500,6 +7588,70 @@ class PipelineGUI:
             self._stop_selected_jobs()
         else:
             self._stop_all_jobs()
+
+    def _cancel_selected_youtube_schedules(self):
+        """Cancel selected items that have not yet been uploaded to Studio.
+
+        This deliberately only cancels queued/review-needed submissions.  A
+        completed Studio reservation has already created a YouTube video and
+        must not be represented as safely cancellable by this local queue.
+        """
+        selected_ids = set(self._selected_job_ids())
+        if not selected_ids:
+            messagebox.showwarning("没有选择任务", "请先选择要取消预约的任务。")
+            return
+
+        cancellable = [
+            item for item in youtube_schedule_queue.load_items()
+            if str(item.get("job_id") or "") in selected_ids
+            and str(item.get("state") or "").strip().lower() in {"queued", "needs_review"}
+        ]
+        if not cancellable:
+            messagebox.showinfo(
+                "没有可取消的预约",
+                "选中的任务没有尚未上传的预约队列项。\n"
+                "已经显示“已上传”的视频不会在这里删除或撤销。",
+            )
+            return
+
+        job_count = len({str(item.get("job_id") or "") for item in cancellable})
+        if not messagebox.askyesno(
+            "确认取消预约",
+            f"将取消 {job_count} 个任务尚未上传的预约队列项。\n\n"
+            "这些任务会显示“未预约”，之后不会自动上传；已上传的视频不会受影响。继续吗？",
+            icon=messagebox.WARNING,
+        ):
+            return
+
+        cancelled_targets: dict[str, dict[str, bool]] = {}
+        errors = []
+        for item in cancellable:
+            job_id = str(item.get("job_id") or "")
+            try:
+                youtube_schedule_queue.update_item(str(item.get("id") or ""), state="cancelled", last_error="")
+            except Exception as exc:
+                errors.append(f"{job_id}: {exc}")
+                continue
+            targets = cancelled_targets.setdefault(job_id, {"main": False, "short": False})
+            if bool(item.get("publish_main")) and not bool(item.get("main_scheduled")):
+                targets["main"] = True
+            if bool(item.get("publish_short")) and not bool(item.get("short_scheduled")):
+                targets["short"] = True
+
+        for job_id, targets in cancelled_targets.items():
+            updates = {}
+            if targets["main"]:
+                updates.update({"publish_schedule_state": "cancelled", "publish_schedule_error": ""})
+            if targets["short"]:
+                updates.update({"short_schedule_state": "cancelled", "short_upload_error": ""})
+            if updates:
+                pr.write_status(pr.job_dir_for(job_id), **updates)
+
+        self._refresh_jobs(force=True)
+        if errors:
+            messagebox.showerror("部分预约未取消", "\n".join(errors))
+        else:
+            messagebox.showinfo("已取消预约", f"已取消 {len(cancellable)} 个尚未上传的预约队列项。")
 
     def _upload_batch_should_stop(self, upload_generation: int) -> bool:
         return upload_generation != self._upload_stop_generation
@@ -8638,12 +8790,13 @@ class PipelineGUI:
         """Return a compact, per-job Short state for the queue table."""
         schedule_state = str(status.get("short_schedule_state") or "").strip().lower()
         schedule_labels = {
-            "queued": "Short 排队等待",
+            "queued": "Short 预约队列中",
             "submitting": "Short 正在提交",
-            "scheduled": "✓ Short 已预约",
+            "scheduled": "✓ Short 已上传",
             "needs_review": "Short 预约需检查",
             "failed": "Short 定时失败",
-            "cancelled": "Short 已跳过",
+            # A cancelled request must not look like it might still upload.
+            "cancelled": "Short 未预约",
         }
         if schedule_state in schedule_labels:
             return schedule_labels[schedule_state]
@@ -8734,6 +8887,8 @@ class PipelineGUI:
                 "title": str(row.get("title", "") or ""),
                 "video": str(row.get("video", "") or ""),
                 "scheduled_at": self._scheduled_queue_time(st),
+                "channel": self._upload_channel_name(row["job_id"], st),
+                "uploaded_at": self._uploaded_queue_time(row["job_id"]),
                 "youtube": self._youtube_queue_status(row["job_id"], st),
             }
             self._job_table_full_values[str(row["job_id"])] = full_values
@@ -8748,6 +8903,8 @@ class PipelineGUI:
                 self._display_job_column("title", full_values["title"]),
                 self._display_job_column("video", full_values["video"]),
                 self._display_job_column("scheduled_at", full_values["scheduled_at"]),
+                self._display_job_column("channel", full_values["channel"]),
+                self._display_job_column("uploaded_at", full_values["uploaded_at"]),
                 self._display_job_column("youtube", full_values["youtube"]),
             )
             self.job_tree.insert("", tk.END, iid=row["job_id"], values=values)
@@ -8774,12 +8931,14 @@ class PipelineGUI:
             return "✓ 上传成功"
         schedule_state = str(status.get("publish_schedule_state") or "").strip().lower()
         schedule_labels = {
-            "queued": "排队等待",
+            "queued": "预约队列中",
             "submitting": "正在提交定时",
-            "scheduled": "✓ 已预约",
+            "scheduled": "✓ 已上传",
             "needs_review": "预约需要检查",
             "failed": "定时提交失败",
-            "cancelled": "预约已跳过",
+            # "已跳过" is ambiguous in a long queue.  State the outcome
+            # plainly so operators know this job will not be uploaded.
+            "cancelled": "未预约",
         }
         if schedule_state in schedule_labels:
             return schedule_labels[schedule_state]
@@ -8819,12 +8978,80 @@ class PipelineGUI:
 
     @staticmethod
     def _scheduled_queue_time(status: dict) -> str:
+        # Once a request is cancelled it no longer has an appointment.  Keep
+        # the old timestamp in status.json for audit/retry purposes, but do
+        # not show it as an active reservation in the task list.
+        if str(status.get("publish_schedule_state") or "").strip().lower() == "cancelled":
+            return ""
         value = str(status.get("publish_scheduled_at") or "").strip()
         try:
             scheduled = datetime.strptime(value, "%Y-%m-%dT%H:%M")
             return f"{scheduled.month}.{scheduled.day}-{scheduled:%H:%M}"
         except ValueError:
             return ""
+
+    @staticmethod
+    def _read_upload_receipt(job_id: str) -> dict:
+        """Return the latest *confirmed* main-video upload receipt.
+
+        ``upload_result.json`` keeps an ``uploads`` list when a task targets
+        multiple profiles.  Older versions mirrored the first entry at the
+        top level, which made a re-upload look like it used the old channel.
+        Do not fall back to a planned channel: this column is an audit of the
+        last upload that actually completed.
+        """
+        receipt_path = pr.job_dir_for(str(job_id)) / "upload_result.json"
+        try:
+            value = json.loads(receipt_path.read_text(encoding="utf-8")) if receipt_path.exists() else {}
+        except (OSError, json.JSONDecodeError):
+            value = {}
+        if not isinstance(value, dict):
+            return {}
+
+        candidates = value.get("uploads")
+        if not isinstance(candidates, list):
+            candidates = []
+        # Include the top-level shape for receipts made by older versions.
+        candidates = [value] + [item for item in candidates if isinstance(item, dict)]
+        for item in reversed(candidates):
+            state = str(item.get("schedule_status") or "").strip().lower()
+            if (
+                str(item.get("video_id") or "").strip()
+                or str(item.get("url") or "").strip()
+                or state in {"scheduled", "published"}
+            ):
+                return dict(item)
+        return {}
+
+    def _upload_channel_name(self, job_id: str, status: dict) -> str:
+        """Return the channel of the latest successful upload only."""
+        receipt = self._read_upload_receipt(job_id)
+        return str(
+            receipt.get("channel")
+            or receipt.get("profile")
+            or ""
+        ).strip()
+
+    def _uploaded_queue_time(self, job_id: str) -> str:
+        """Show the actual submit time; old receipts fall back to their mtime."""
+        receipt_path = pr.job_dir_for(str(job_id)) / "upload_result.json"
+        receipt = self._read_upload_receipt(job_id)
+        if not receipt:
+            return ""
+        value = str(receipt.get("uploaded_at") or "").strip()
+        if value:
+            try:
+                uploaded = datetime.fromisoformat(value.replace("Z", "+00:00"))
+                return f"{uploaded.month}.{uploaded.day}-{uploaded:%H:%M}"
+            except ValueError:
+                return value.replace("T", " ")
+        try:
+            if receipt_path.exists():
+                uploaded = datetime.fromtimestamp(receipt_path.stat().st_mtime)
+                return f"{uploaded.month}.{uploaded.day}-{uploaded:%H:%M}"
+        except OSError:
+            pass
+        return ""
 
     def _job_tree_font(self):
         font = getattr(self, "_job_id_font", None)
@@ -8925,14 +9152,15 @@ class PipelineGUI:
 
     def _refresh_job_table_display(self):
         """Reveal or hide long cell content after the operator resizes columns."""
+        columns = list(self.job_tree["columns"])
         for iid in self.job_tree.get_children():
             values = list(self.job_tree.item(iid, "values"))
             if values:
                 values[0] = self._display_job_id(str(iid))
                 full_values = getattr(self, "_job_table_full_values", {}).get(str(iid), {})
-                values[7] = self._display_job_column("title", full_values.get("title", values[7]))
-                values[8] = self._display_job_column("video", full_values.get("video", values[8]))
-                values[9] = self._display_job_column("youtube", full_values.get("youtube", values[9]))
+                for column in ("title", "video", "scheduled_at", "channel", "uploaded_at", "youtube"):
+                    index = columns.index(column)
+                    values[index] = self._display_job_column(column, full_values.get(column, values[index]))
                 self.job_tree.item(iid, values=values)
 
     def _poll_jobs(self):

@@ -206,8 +206,7 @@ def test_metadata_stage_writes_configured_display_clean_candidates(tmp_path, mon
 
 
 def test_selected_text_account_overrides_the_default_text_route(monkeypatch):
-    values = dict(pipeline_runner.config._data)
-    values.update({
+    values = {
         "ai_api_enabled": True,
         "ai_api_base_url": "https://default.example/v1",
         "ai_api_key": "default-key",
@@ -217,8 +216,12 @@ def test_selected_text_account_overrides_the_default_text_route(monkeypatch):
         "relay_station_1_base_url": "https://text.example/v1",
         "relay_station_1_api_key": "text-key",
         "relay_station_1_text_model": "text-model",
-    })
-    monkeypatch.setattr(pipeline_runner.config, "_data", values)
+    }
+    monkeypatch.setattr(pipeline_runner.config, "get", lambda key, default=None: values.get(key, default))
+    monkeypatch.setattr(pipeline_runner.config, "llm_provider", "openai")
+    monkeypatch.setattr(pipeline_runner.config, "llm_base_url", "https://legacy.example/v1")
+    monkeypatch.setattr(pipeline_runner.config, "llm_api_key", "legacy-key")
+    monkeypatch.setattr(pipeline_runner.config, "llm_model", "legacy-model")
 
     route = pipeline_runner._llm_route_settings()
 
@@ -231,8 +234,7 @@ def test_selected_text_account_overrides_the_default_text_route(monkeypatch):
 
 
 def test_text_route_uses_the_default_account_when_no_text_account_is_selected(monkeypatch):
-    values = dict(pipeline_runner.config._data)
-    values.update({
+    values = {
         "ai_api_enabled": True,
         "ai_api_base_url": "https://default.example/v1",
         "ai_api_key": "default-key",
@@ -242,8 +244,12 @@ def test_text_route_uses_the_default_account_when_no_text_account_is_selected(mo
         "relay_station_1_base_url": "https://text.example/v1",
         "relay_station_1_api_key": "text-key",
         "relay_station_1_text_model": "text-model",
-    })
-    monkeypatch.setattr(pipeline_runner.config, "_data", values)
+    }
+    monkeypatch.setattr(pipeline_runner.config, "get", lambda key, default=None: values.get(key, default))
+    monkeypatch.setattr(pipeline_runner.config, "llm_provider", "openai")
+    monkeypatch.setattr(pipeline_runner.config, "llm_base_url", "https://legacy.example/v1")
+    monkeypatch.setattr(pipeline_runner.config, "llm_api_key", "legacy-key")
+    monkeypatch.setattr(pipeline_runner.config, "llm_model", "legacy-model")
 
     route = pipeline_runner._llm_route_settings()
 
@@ -256,8 +262,7 @@ def test_text_route_uses_the_default_account_when_no_text_account_is_selected(mo
 
 
 def test_short_text_route_uses_its_selected_account(monkeypatch):
-    values = dict(pipeline_runner.config._data)
-    values.update({
+    values = {
         "ai_api_enabled": True,
         "ai_api_base_url": "https://default.example/v1",
         "ai_api_key": "default-key",
@@ -268,8 +273,12 @@ def test_short_text_route_uses_its_selected_account(monkeypatch):
         "relay_station_1_base_url": "https://api.quickrouter.ai/v1",
         "relay_station_1_api_key": "short-key",
         "relay_station_1_text_model": "short-model",
-    })
-    monkeypatch.setattr(pipeline_runner.config, "_data", values)
+    }
+    monkeypatch.setattr(pipeline_runner.config, "get", lambda key, default=None: values.get(key, default))
+    monkeypatch.setattr(pipeline_runner.config, "llm_provider", "openai")
+    monkeypatch.setattr(pipeline_runner.config, "llm_base_url", "https://legacy.example/v1")
+    monkeypatch.setattr(pipeline_runner.config, "llm_api_key", "legacy-key")
+    monkeypatch.setattr(pipeline_runner.config, "llm_model", "legacy-model")
 
     route = pipeline_runner._short_llm_route_settings()
 

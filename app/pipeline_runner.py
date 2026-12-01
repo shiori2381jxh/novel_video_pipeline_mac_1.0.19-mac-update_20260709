@@ -583,7 +583,11 @@ _STAGE_LABELS = {
 
 def stage_display(status: dict) -> str:
     stage = str(status.get("stage") or "")
-    label = _STAGE_LABELS.get(stage, stage or "未知")
+    # A status-only directory may be left behind when an old scheduled-publish
+    # record touches a job that has since been moved into preliminary scoring.
+    # It has no production stage at all; call that out instead of displaying a
+    # misleading generic "未知" state.
+    label = _STAGE_LABELS.get(stage, stage or "任务记录不完整")
     if stage == "tts" and str(status.get("audio_mode") or "") == "imported":
         label = "3/6 读取导入音频"
     try:
@@ -605,6 +609,14 @@ def list_jobs(limit: int = 50) -> list[dict]:
         return rows
     for d in [p for p in JOBS_DIR.iterdir() if p.is_dir()]:
         st = load_status(d.name)
+        # Preliminary-scoring mode deliberately removes the original job
+        # directory and retains a compact package under data/预备分 instead.
+        # Historical schedule records can recreate a tiny status-only folder
+        # at the old job path.  It cannot be produced or resumed, so do not
+        # show it in the normal production queue as an "unknown" job.
+        package_dir = PRELIMINARY_JOBS_DIR / f"{PRELIMINARY_JOB_PREFIX}{d.name}"
+        if not str(st.get("stage") or "").strip() and (package_dir / PRELIMINARY_PACKAGE_MANIFEST).is_file():
+            continue
         rows.append(
             {
                 "job_id": d.name,
@@ -9439,6 +9451,7 @@ def stage_upload(
             results.append(
                 {
                     "profile": profile_name,
+                    "channel": str(profile.get("youtube_channel_name") or profile_name).strip(),
                     "chrome_profile": chrome_profile,
                     "video_id": video_id,
                     "url": url,
@@ -9450,9 +9463,15 @@ def stage_upload(
                     "scheduled_at": scheduled_at if schedule_enabled else "",
                     "schedule_timezone": schedule_timezone if schedule_enabled else "",
                     "schedule_status": "scheduled" if schedule_enabled else "published",
+                    "uploaded_at": datetime.now().astimezone().isoformat(timespec="seconds"),
                 }
             )
-            _write_json(receipt_path, {"uploads": results, **results[0]})
+            # The task-table summary represents the most recently completed
+            # upload.  This matters when an operator re-runs a task against a
+            # different channel (and when a single run targets several
+            # channels): the first result is historical, the last result is
+            # the one that just succeeded.
+            _write_json(receipt_path, {"uploads": results, **results[-1]})
             if schedule_enabled:
                 on_log(f"  OK scheduled [{profile_name}] {scheduled_at}: {url or video_id}")
             else:
@@ -9461,7 +9480,7 @@ def stage_upload(
         _release_upload_lock(lock_path, job_dir.name)
     if not results:
         raise RuntimeError("YouTube upload failed")
-    _write_json(receipt_path, {"uploads": results, **results[0]})
+    _write_json(receipt_path, {"uploads": results, **results[-1]})
     if len(results) > 1:
         on_log(f"  OK uploaded {len(results)} copies")
     return str(results[0].get("url") or "")

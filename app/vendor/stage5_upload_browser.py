@@ -143,6 +143,26 @@ class _Delays:
 # Chrome 重启工具
 # ─────────────────────────────────────────────────────────────
 
+def _find_bundled_chromium_exe() -> Optional[str]:
+    """Return the project-local Playwright Chromium without starting Playwright.
+
+    Keeping this lookup filesystem-only matters on machines whose system
+    Chrome is updating or has become unusable: the upload browser must still
+    be able to start from the runtime bundled with this project.
+    """
+    if os.name != "nt":
+        return None
+    root = Path(__file__).parent.parent.parent / "runtime" / "playwright-browsers"
+    try:
+        candidates = sorted(root.glob("chromium-*/chrome-win64/chrome.exe"), reverse=True)
+    except OSError:
+        return None
+    for candidate in candidates:
+        if candidate.is_file():
+            return str(candidate)
+    return None
+
+
 def _find_chrome_exe() -> Optional[str]:
     candidates = []
     found = (
@@ -175,6 +195,9 @@ def _find_chrome_exe() -> Optional[str]:
     for c in candidates:
         if Path(c).exists():
             return c
+    bundled_chromium = _find_bundled_chromium_exe()
+    if bundled_chromium:
+        return bundled_chromium
     playwright_chromium = _find_playwright_chromium_exe()
     if playwright_chromium:
         return playwright_chromium
@@ -245,10 +268,14 @@ def _kill_chrome(profile_dir: Optional[Path] = None):
     try:
         r = subprocess.run(
             ["powershell", "-NoProfile", "-Command", ps],
-            capture_output=True, text=True, timeout=10,
+            # The local PowerShell output follows the Windows ANSI code page
+            # (often Shift-JIS on this machine).  We only need the fixed
+            # marker below, so keep raw bytes and avoid a decode failure that
+            # prevented the channel-settings Chrome from restarting.
+            capture_output=True, timeout=10,
             creationflags=0x08000000,
         )
-        matched = "killed" in (r.stdout or "")
+        matched = b"killed" in (r.stdout or b"")
     except Exception:
         pass
     if matched:
@@ -364,6 +391,116 @@ def read_current_studio_channel(timeout_seconds: int = 300) -> dict:
                     return {"channel_id": channel_id, "channel_name": channel_name, "url": page.url}
             page.wait_for_timeout(1_000)
         raise RuntimeError("未能读取当前 YouTube Studio 频道；请确认页面已登录并进入频道信息中心")
+
+
+def _select_bound_studio_channel(page, channel_id: str, channel_name: str, on_log: Callable) -> bool:
+    """Open and verify the scheme's channel before exposing upload controls."""
+    channel_id = str(channel_id or "").strip()
+    channel_name = " ".join(str(channel_name or "").split())
+    if not re.fullmatch(r"UC[A-Za-z0-9_-]{22}", channel_id):
+        on_log("❌ 频道方案缺少有效的频道 ID，请先在 Studio 选择频道并重新绑定。")
+        return False
+    if "accounts.google.com" in page.url or "youtube.com/signin" in page.url:
+        on_log("❌ 此 Chrome 资料尚未登录 YouTube，请在浏览器中登录对应频道后重试。")
+        return False
+
+    current = re.search(r"studio\.youtube\.com/channel/([^/?#]+)", page.url)
+    try:
+        if "糟糕" in page.title().strip() or "Oops" in page.title().strip():
+            current = None
+    except Exception:
+        pass
+    if not current or current.group(1) != channel_id:
+        # A Google login may manage many Brand channels, but Studio still has
+        # one active YouTube channel identity.  Navigating straight to another
+        # /channel/ID shows its "Oops/no permission" page.  Switch identity via
+        # YouTube's account menu first, then verify both ID and visible name.
+        on_log(f"正在切换 YouTube 频道：{channel_name or channel_id}...")
+        try:
+            if not current:
+                page.goto("https://studio.youtube.com", wait_until="domcontentloaded", timeout=60_000)
+            if "accounts.google.com" in page.url or "youtube.com/signin" in page.url:
+                on_log("❌ 此 Chrome 资料尚未登录 YouTube，请先登录对应 Google 账号。")
+                return False
+            switch_item = page.locator("ytd-compact-link-renderer").filter(
+                has_text=re.compile(r"切换账号|切換帳戶|Switch account|アカウントを切り替える")
+            ).first
+            for _ in range(2):
+                if switch_item.is_visible():
+                    break
+                page.locator("button#avatar-btn").click(timeout=15_000)
+                try:
+                    switch_item.wait_for(state="visible", timeout=5_000)
+                    break
+                except Exception:
+                    pass
+            if not switch_item.is_visible():
+                on_log("❌ 找不到 YouTube 的“切换账号”菜单，请在 Chrome 中手动切换频道。")
+                return False
+            switch_item.click(timeout=15_000)
+            page.locator("ytd-account-item-renderer").filter(
+                has_text=channel_name
+            ).first.wait_for(state="visible", timeout=15_000)
+            matches = []
+            for item in page.locator("ytd-account-item-renderer").all():
+                lines = item.inner_text(timeout=3_000).splitlines()
+                display_name = " ".join((lines[0] if lines else "").split())
+                if display_name == channel_name:
+                    matches.append(item)
+            if len(matches) != 1:
+                on_log(f"❌ 切换菜单中找到 {len(matches)} 个“{channel_name}”；请手动确认频道。")
+                return False
+            matches[0].click(timeout=15_000)
+            page.wait_for_url(re.compile(rf"/channel/{re.escape(channel_id)}(?:[/?#]|$)"), timeout=30_000)
+        except Exception as exc:
+            on_log(f"❌ 切换到目标频道失败：{exc}")
+            return False
+    try:
+        if "糟糕" in page.title().strip() or "Oops" in page.title().strip():
+            on_log("❌ 此账号目前无法访问目标频道；请切换到有权限的 Google 账号。")
+            return False
+    except Exception:
+        pass
+
+    for selector in ("ytcp-navigation-drawer #entity-name", "#entity-name"):
+        try:
+            locator = page.locator(selector).first
+            locator.wait_for(state="visible", timeout=15_000)
+            actual_name = " ".join(locator.inner_text(timeout=5_000).split())
+            actual_id_match = re.search(r"studio\.youtube\.com/channel/([^/?#]+)", page.url)
+            actual_id = actual_id_match.group(1) if actual_id_match else ""
+            if actual_id == channel_id and (not channel_name or actual_name == channel_name):
+                on_log(f"✓ 已打开目标频道：{actual_name}（{channel_id}）")
+                return True
+            on_log(
+                f"❌ 频道不匹配：Studio 显示「{actual_name or '无法读取'}」"
+                f"（{actual_id or '无频道 ID'}），方案要求「{channel_name}」（{channel_id}）。"
+            )
+            return False
+        except Exception:
+            continue
+    on_log("❌ Studio 没有显示目标频道信息；请检查登录账号或在 Studio 手动切换频道。")
+    return False
+
+
+def open_bound_studio_channel(channel_id: str, channel_name: str, on_log: Callable) -> bool:
+    """Switch the visible debug Chrome tab to a scheme's saved channel."""
+    from playwright.sync_api import sync_playwright
+
+    with sync_playwright() as pw:
+        browser = pw.chromium.connect_over_cdp(f"http://127.0.0.1:{_DEBUG_PORT}")
+        ctx = browser.contexts[0] if browser.contexts else browser.new_context()
+        page = next((p for p in reversed(ctx.pages) if "studio.youtube.com" in p.url), None)
+        if page is None:
+            page = ctx.new_page()
+            page.goto("https://studio.youtube.com", timeout=60_000)
+        selected = _select_bound_studio_channel(page, channel_id, channel_name, on_log)
+        if not selected:
+            try:
+                page.goto("https://studio.youtube.com", timeout=60_000)
+            except Exception:
+                pass
+        return selected
 
 
 def _clean_chrome_debug_profile_cache(profile_dir: Path, on_log: Callable | None = None):
@@ -605,6 +742,15 @@ def upload_via_browser(job, config, video_path: Path, title: str,
     expected_channel_id = str(profile.get("youtube_channel_id") or "").strip()
     expected_channel_name = str(profile.get("youtube_channel_name") or profile_name or "").strip()
     on_log(f"上传方案: 「{profile_name}」  账号资料: {chrome_profile}  流程: {'精简' if flow == 'simple' else '完整'}")
+    # An already-running GUI can still hold the old, wrongly auto-bound
+    # profile values until it is restarted.  Reject those stale values before
+    # opening Studio so a one-click upload cannot target another scheme.
+    if profile_name and expected_channel_name and profile_name != expected_channel_name:
+        on_log(
+            f"❌ 频道方案「{profile_name}」保存的绑定名称是「{expected_channel_name}」，"
+            "两者不一致。请重启 GUI 并重新选择频道后再上传。"
+        )
+        return None
 
     _MAX_BROWSER_RESTARTS = 3
     for _browser_attempt in range(1, _MAX_BROWSER_RESTARTS + 1):
@@ -797,14 +943,13 @@ def _run_upload_session(job, config, video_path, title, cover_path,
                     return None
 
                 if _attempt > 1:
-                    on_log(f"⚠ 上传流程第 {_attempt} 次重试，导航回 Studio 主页重新开始...")
+                    on_log(f"⚠ 上传流程第 {_attempt} 次重试，打开 Studio 主页重新开始...")
                     _close_stale_file_dialogs()
                     try:
-                        channel_m = re.search(r"studio\.youtube\.com/channel/([^/?]+)", page.url)
-                        if channel_m:
-                            page.goto(f"https://studio.youtube.com/channel/{channel_m.group(1)}", timeout=60_000)
-                        else:
-                            page.goto("https://studio.youtube.com", timeout=60_000)
+                        # Let Studio restore the account's current channel.  A fresh
+                        # direct /channel/UC... navigation can briefly show a false
+                        # permission page before Studio restores its session context.
+                        page.goto("https://studio.youtube.com", timeout=60_000)
                         page.wait_for_load_state("domcontentloaded", timeout=30_000)
                     except Exception as nav_e:
                         on_log(f"  导航失败: {nav_e}，继续尝试...")
@@ -1022,43 +1167,32 @@ def _do_upload(page, job, config, video_path: Path, title: str,
         _emit_upload_progress(upload_state, pct, on_progress)
 
     # ── 步骤1：确认 Studio 已就绪 ─────────────────────────
-    on_log("打开 YouTube Studio...")
-    if expected_channel_id:
-        clean_url = f"https://studio.youtube.com/channel/{expected_channel_id}"
-        current_match = re.search(r"studio\.youtube\.com/channel/([^/?#]+)", page.url)
-        # Every upload owns this newly-created temporary tab.  Always reset it
-        # to the clean channel home before looking for Create; a previous
-        # /videos/upload route can keep an old dialog/overlay alive and has no
-        # usable header Create control.
-        if (
-            not current_match or
-            current_match.group(1) != expected_channel_id or
-            page.url.rstrip("/") != clean_url
-        ):
-            page.goto(clean_url, timeout=TIMEOUT)
-    elif not re.search(r"studio\.youtube\.com/channel/[^/]+/?$", page.url):
-        channel_m = re.search(r"studio\.youtube\.com/channel/([^/?]+)", page.url)
-        if channel_m:
-            clean_url = f"https://studio.youtube.com/channel/{channel_m.group(1)}"
-        else:
-            clean_url = "https://studio.youtube.com"
-        page.goto(clean_url, timeout=TIMEOUT)
+    on_log("打开 YouTube Studio 主页并恢复当前登录频道...")
+    # Uploads get a new temporary tab.  Start from the Studio root instead of
+    # forcing /channel/<id>: the latter can briefly show a misleading
+    # permission page while YouTube restores a multi-channel session.  The
+    # immutable ID check below still prevents an upload to the wrong channel.
+    page.goto("https://studio.youtube.com", timeout=TIMEOUT)
+    try:
+        page.wait_for_url(re.compile(r"studio\.youtube\.com/channel/"), timeout=LOGIN_WAIT)
+    except PWTimeout:
+        on_log(f"❌ 未能进入 Studio 主页，当前: {page.url}")
+        return None
+    cur = page.url
+    if "accounts.google.com" in cur or "youtube.com/signin" in cur:
+        on_log("检测到登录页面，请在浏览器中完成登录（最多 5 分钟）...")
         try:
             page.wait_for_url(re.compile(r"studio\.youtube\.com/channel/"), timeout=LOGIN_WAIT)
         except PWTimeout:
-            on_log(f"❌ 未能进入 Studio 主页，当前: {page.url}")
+            on_log("❌ 登录超时")
             return None
-        cur = page.url
-        if "accounts.google.com" in cur or "youtube.com/signin" in cur:
-            on_log("检测到登录页面，请在浏览器中完成登录（最多 5 分钟）...")
-            try:
-                page.wait_for_url(re.compile(r"studio\.youtube\.com/channel/"), timeout=LOGIN_WAIT)
-            except PWTimeout:
-                on_log("❌ 登录超时")
-                return None
 
     page.wait_for_load_state("domcontentloaded", timeout=TIMEOUT)
     on_log(f"✓ Studio 已就绪: {page.url}")
+    if expected_channel_id and not _select_bound_studio_channel(
+        page, expected_channel_id, expected_channel_name, on_log
+    ):
+        return _CHANNEL_GUARD_FAILED
     if not _verify_studio_channel(page, expected_channel_name, expected_channel_id, on_log):
         return _CHANNEL_GUARD_FAILED
 

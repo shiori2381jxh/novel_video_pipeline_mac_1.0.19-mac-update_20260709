@@ -14,8 +14,8 @@ def test_enqueue_appends_later_batch_after_existing_batch(monkeypatch, tmp_path)
     assert [item["state"] for item in queue.load_items()] == ["queued"] * 4
 
 
-def test_interrupted_submission_without_receipt_blocks_later_queued_work(monkeypatch, tmp_path):
-    """Automatically retrying an interrupted Studio click could duplicate a video."""
+def test_interrupted_submission_without_receipt_leaves_later_queued_work_available(monkeypatch, tmp_path):
+    """Do not retry the uncertain item, while allowing later queued work to proceed."""
     monkeypatch.setattr(queue, "QUEUE_FILE", tmp_path / "youtube_schedule_queue.json")
 
     first, second = queue.enqueue([{"job_id": "first"}, {"job_id": "second"}])
@@ -27,7 +27,7 @@ def test_interrupted_submission_without_receipt_blocks_later_queued_work(monkeyp
         ("first", "needs_review"),
         ("second", "queued"),
     ]
-    assert queue.next_pending() is None
+    assert queue.next_pending()["id"] == second["id"]
 
 
 def test_interrupted_submission_with_receipt_allows_next_item(monkeypatch, tmp_path):
