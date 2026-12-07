@@ -658,6 +658,60 @@ def count_running_workers() -> int:
     return count
 
 
+_ACTIVE_WORKER_STAGES = {
+    "worker_starting", "starting", "scrape", "clean", "api_preprocessing", "tts",
+    "images_prefetch", "pacing", "images", "cover", "compose", "short", "upload",
+}
+
+
+def recover_interrupted_workers(*, on_log: LogFn = _noop) -> list[str]:
+    """Repair task records left behind by a worker that exited unexpectedly.
+
+    A worker normally clears ``worker.pid`` and starts the next queued task in
+    its ``finally`` block. Power loss, Task Manager, or a Python crash can skip
+    that block. A queued task can safely be dispatched again; an interrupted
+    production task is marked failed so API work or uploads are never repeated
+    without the operator's decision.
+    """
+    if not JOBS_DIR.exists():
+        return []
+    recovered: list[str] = []
+    for job_dir in JOBS_DIR.iterdir():
+        if not job_dir.is_dir():
+            continue
+        job_id = job_dir.name
+        status = load_status(job_id, include_worker=False)
+        try:
+            recorded_pid = int(status.get("worker_pid") or 0)
+        except (TypeError, ValueError):
+            recorded_pid = 0
+        if not recorded_pid or pid_alive(recorded_pid):
+            continue
+
+        clear_worker_pid(job_id, recorded_pid)
+        stage = str(status.get("stage") or "").strip()
+        if stage in _ACTIVE_WORKER_STAGES:
+            previous_error = str(status.get("error") or "").strip()
+            message = "工作进程已意外退出；任务未自动重试，请检查日志后重试。"
+            if previous_error:
+                message = f"{message} 上次错误：{previous_error}"
+            write_status(
+                job_dir,
+                stage="failed",
+                worker_pid=None,
+                finished_at=time.strftime("%Y-%m-%d %H:%M:%S"),
+                error=message,
+            )
+            append_log(job_dir, f"recovered stale worker pid={recorded_pid}: marked failed")
+            on_log(f"  recovered interrupted task {job_id}; marked failed")
+        else:
+            write_status(job_dir, worker_pid=None)
+            append_log(job_dir, f"recovered stale worker pid={recorded_pid}: queue remains {stage or 'unknown'}")
+            on_log(f"  cleared stale worker pid for {job_id}")
+        recovered.append(job_id)
+    return recovered
+
+
 def job_acceleration_enabled(job_id: str) -> bool:
     return bool(load_status(job_id, include_worker=False).get("acceleration_enabled", False))
 

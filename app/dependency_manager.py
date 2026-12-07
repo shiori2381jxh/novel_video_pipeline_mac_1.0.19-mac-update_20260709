@@ -6,8 +6,8 @@ app.config, so app.gui can run it before importing httpx/Pillow/edge_tts.
 from __future__ import annotations
 
 import argparse
+import importlib
 import importlib.metadata
-import importlib.util
 import json
 import os
 import re
@@ -46,10 +46,13 @@ class PythonRequirement:
     import_name: str
     minimum: str
     scope: str
+    maximum: str = ""
+    runtime_imports: tuple[str, ...] = ()
 
     @property
     def requirement(self) -> str:
-        return f"{self.dist}>={self.minimum}" if self.minimum else self.dist
+        requirement = f"{self.dist}>={self.minimum}" if self.minimum else self.dist
+        return f"{requirement},<{self.maximum}" if self.maximum else requirement
 
 
 @dataclass
@@ -64,7 +67,10 @@ class DependencyStatus:
 
 PYTHON_REQUIREMENTS = [
     PythonRequirement("httpx", "httpx", "0.27.0", "core"),
-    PythonRequirement("selectolax", "selectolax", "0.3.21", "core"),
+    PythonRequirement(
+        "selectolax", "selectolax", "1.0.0", "core", maximum="2",
+        runtime_imports=("selectolax.lexbor",),
+    ),
     PythonRequirement("beautifulsoup4", "bs4", "4.12.0", "core"),
     PythonRequirement("edge-tts", "edge_tts", "6.1.10", "core"),
     PythonRequirement("Pillow", "PIL", "10.0.0", "core"),
@@ -100,6 +106,8 @@ def ensure_dependencies(*, scope: str = "full", on_log: LogFn | None = None) -> 
     if missing:
         log("[依赖检测] 缺少/版本过低的 Python 包：" + ", ".join(item.name for item in missing))
         if bool(config.get("dependency_auto_install_python", True)):
+            if any(item.name == "selectolax" for item in missing):
+                force_reinstall_selectolax(log)
             install_python_requirements(selected if scope == "core" else None, log)
             python_after = check_python_requirements(scope=scope)
         else:
@@ -201,6 +209,30 @@ def install_python_requirements(requirements: list[PythonRequirement] | None, lo
         log("[依赖检测] pip 安装失败：\n" + tail)
         raise RuntimeError("pip install failed")
     log("[依赖检测] Python 包安装完成。")
+
+
+def force_reinstall_selectolax(log: LogFn) -> None:
+    """Replace selectolax instead of trusting a stale/broken wheel install."""
+    if not _ensure_pip(log):
+        raise RuntimeError("pip 不可用，无法修复 selectolax")
+    cmd = [
+        sys.executable, "-m", "pip", "install", "--disable-pip-version-check",
+        "--upgrade", "--force-reinstall", "selectolax>=1.0,<2",
+    ]
+    index_url = str(config.get("dependency_pip_index_url", "") or "").strip()
+    if index_url:
+        cmd.extend(["-i", index_url])
+    extra_args = str(config.get("dependency_pip_extra_args", "") or "").strip()
+    if extra_args:
+        cmd.extend(shlex.split(extra_args))
+    log("[依赖检测] 正在强制重装 selectolax，以修复 lexbor DLL...")
+    timeout = int(config.get("dependency_pip_timeout_seconds", 1800) or 1800)
+    proc = _run(cmd, timeout=timeout)
+    if proc.returncode != 0:
+        tail = _tail(proc.stdout + "\n" + proc.stderr, 3000)
+        log("[依赖检测] selectolax 强制重装失败：\n" + tail)
+        raise RuntimeError("selectolax force reinstall failed")
+    log("[依赖检测] selectolax 已强制重装。")
 
 
 def ensure_ffmpeg(log: LogFn) -> DependencyStatus:
@@ -446,10 +478,31 @@ def _check_python_requirement(req: PythonRequirement) -> DependencyStatus:
         installed = importlib.metadata.version(req.dist)
     except importlib.metadata.PackageNotFoundError:
         installed = ""
-    import_ok = importlib.util.find_spec(req.import_name) is not None
+    import_ok = True
+    import_error = ""
+    for module_name in (req.import_name, *req.runtime_imports):
+        try:
+            importlib.import_module(module_name)
+        except (ImportError, OSError) as exc:
+            import_ok = False
+            import_error = f"{module_name} import failed: {exc}"
+            break
+        except Exception as exc:
+            import_ok = False
+            import_error = f"{module_name} import failed: {exc}"
+            break
     version_ok = bool(installed) and _version_gte(installed, req.minimum)
+    if version_ok and req.maximum:
+        version_ok = _version_tuple(installed) < _version_tuple(req.maximum)
     ok = bool(import_ok and version_ok)
-    detail = "ok" if ok else ("not installed" if not installed else "version too old or import failed")
+    if ok:
+        detail = "ok"
+    elif not installed:
+        detail = "not installed"
+    elif not version_ok:
+        detail = "version incompatible"
+    else:
+        detail = import_error or "import failed"
     return DependencyStatus(
         name=req.dist,
         ok=ok,

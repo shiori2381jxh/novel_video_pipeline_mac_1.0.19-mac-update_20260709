@@ -10,6 +10,7 @@ if (Get-Variable -Name PSNativeCommandUseErrorActionPreference -ErrorAction Sile
 $projectRoot = [System.IO.Path]::GetFullPath((Join-Path $PSScriptRoot ".."))
 $python = Join-Path $projectRoot ".venv\Scripts\python.exe"
 $runtimeDir = Join-Path $projectRoot "data\runtime"
+$setupScript = Join-Path $projectRoot "scripts\setup_windows.ps1"
 
 New-Item -ItemType Directory -Force -Path $runtimeDir | Out-Null
 # Keep one log per launch.  PowerShell's native-command redirection holds the
@@ -18,10 +19,26 @@ New-Item -ItemType Directory -Force -Path $runtimeDir | Out-Null
 $log = Join-Path $runtimeDir ("gui_launch_{0}.log" -f (Get-Date -Format "yyyyMMdd_HHmmss_fff"))
 
 if (-not (Test-Path -LiteralPath $python -PathType Leaf)) {
-    $message = "[ERROR] Windows Python environment is missing: $python`nRun Install_Windows_Dependencies.bat and try again."
-    Add-Content -LiteralPath $log -Value $message -Encoding utf8
-    Write-Error $message
-    exit 1
+    Add-Content -LiteralPath $log -Value "[startup] .venv is missing; installing the Windows runtime." -Encoding utf8
+    & powershell.exe -NoLogo -NoProfile -ExecutionPolicy Bypass -File $setupScript
+    if ($LASTEXITCODE -ne 0) {
+        $message = "[ERROR] Windows runtime setup failed. Run Install_Windows_Dependencies.bat for details."
+        Add-Content -LiteralPath $log -Value $message -Encoding utf8
+        Write-Error $message
+        exit 1
+    }
+}
+
+& $python -c "import tkinter, httpx, edge_tts; from PIL import Image" 2>$null
+if ($LASTEXITCODE -ne 0) {
+    Add-Content -LiteralPath $log -Value "[startup] GUI dependencies are incomplete; repairing the Windows runtime." -Encoding utf8
+    & powershell.exe -NoLogo -NoProfile -ExecutionPolicy Bypass -File $setupScript
+    if ($LASTEXITCODE -ne 0) {
+        $message = "[ERROR] Windows runtime repair failed. Run Install_Windows_Dependencies.bat for details."
+        Add-Content -LiteralPath $log -Value $message -Encoding utf8
+        Write-Error $message
+        exit 1
+    }
 }
 
 Push-Location -LiteralPath $projectRoot
