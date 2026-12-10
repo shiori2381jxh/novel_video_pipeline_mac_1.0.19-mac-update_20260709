@@ -9170,12 +9170,15 @@ class PipelineGUI:
         # available worker slot while the GUI remains open.
         if time.monotonic() >= self._next_worker_recovery_at:
             self._next_worker_recovery_at = time.monotonic() + 15.0
-            recovered = pr.recover_interrupted_workers()
-            started = pr.start_next_queued_job()
-            if recovered:
-                self._append_probe_log(f"[队列恢复] 已处理 {len(recovered)} 个异常中断的工作进程记录。")
-            if started:
-                self._append_probe_log(f"[队列恢复] 已启动排队任务：{started[0]}")
+            try:
+                recovered = pr.recover_interrupted_workers()
+                started = pr.start_next_queued_job()
+                if recovered:
+                    self._append_probe_log(f"[队列恢复] 已处理 {len(recovered)} 个异常中断的工作进程记录。")
+                if started:
+                    self._append_probe_log(f"[队列恢复] 已启动排队任务：{started[0]}")
+            except Exception as exc:
+                self._append_probe_log(f"[队列恢复] 检查失败，将自动重试：{redact_secret_text(exc)}")
         self._refresh_jobs()
         # This scan reads every task's status.  It only needs to be prompt
         # enough for an operator decision, not to run alongside every table

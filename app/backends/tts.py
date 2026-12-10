@@ -439,13 +439,17 @@ def _xml_escape(s: str) -> str:
              .replace(">", "&gt;").replace('"', "&quot;"))
 
 
+class AudioProbeTimeout(TimeoutError):
+    """Audio duration could not be checked within the allowed time."""
+
+
 def _audio_duration(path: Path) -> float:
     """用 ffprobe 读时长（秒）。"""
     import subprocess
     from app.concurrency import media_probe_slot
     from app.utils.ffmpeg import ffmpeg_path, ffprobe_path
     try:
-        with media_probe_slot(action="ffprobe"):
+        with media_probe_slot(action="ffprobe", timeout_seconds=60):
             r = subprocess.run(
                 [ffprobe_path(), "-v", "error", "-show_entries", "format=duration",
                  "-of", "default=noprint_wrappers=1:nokey=1", str(path)],
@@ -453,10 +457,14 @@ def _audio_duration(path: Path) -> float:
             )
         if r.returncode == 0 and r.stdout.strip():
             return float(r.stdout.strip())
+    except subprocess.TimeoutExpired as exc:
+        raise AudioProbeTimeout(f"ffprobe timed out while reading {path}") from exc
+    except TimeoutError as exc:
+        raise AudioProbeTimeout(str(exc)) from exc
     except Exception:
         pass
     try:
-        with media_probe_slot(action="ffmpeg duration"):
+        with media_probe_slot(action="ffmpeg duration", timeout_seconds=60):
             r = subprocess.run(
                 [ffmpeg_path(), "-hide_banner", "-i", str(path)],
                 capture_output=True,
@@ -470,6 +478,10 @@ def _audio_duration(path: Path) -> float:
             return 0.0
         hours, minutes, seconds = match.groups()
         return int(hours) * 3600 + int(minutes) * 60 + float(seconds)
+    except subprocess.TimeoutExpired as exc:
+        raise AudioProbeTimeout(f"ffmpeg timed out while reading {path}") from exc
+    except TimeoutError as exc:
+        raise AudioProbeTimeout(str(exc)) from exc
     except Exception:
         return 0.0
 

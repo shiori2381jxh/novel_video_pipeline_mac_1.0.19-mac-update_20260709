@@ -8,6 +8,7 @@ the owning PID is still alive.
 from __future__ import annotations
 
 import os
+import secrets
 import subprocess
 import sys
 import time
@@ -53,8 +54,15 @@ def pid_alive(pid: int | None) -> bool:
         return True
     try:
         import ctypes
+        from ctypes import wintypes
 
         kernel32 = ctypes.WinDLL("kernel32", use_last_error=True)
+        kernel32.OpenProcess.argtypes = (wintypes.DWORD, wintypes.BOOL, wintypes.DWORD)
+        kernel32.OpenProcess.restype = wintypes.HANDLE
+        kernel32.GetExitCodeProcess.argtypes = (wintypes.HANDLE, ctypes.POINTER(wintypes.DWORD))
+        kernel32.GetExitCodeProcess.restype = wintypes.BOOL
+        kernel32.CloseHandle.argtypes = (wintypes.HANDLE,)
+        kernel32.CloseHandle.restype = wintypes.BOOL
         process_query_limited_information = 0x1000
         error_invalid_parameter = 87
         error_access_denied = 5
@@ -68,7 +76,7 @@ def pid_alive(pid: int | None) -> bool:
             if error == error_access_denied:
                 return True
             return False
-        exit_code = ctypes.c_ulong()
+        exit_code = wintypes.DWORD()
         try:
             if not kernel32.GetExitCodeProcess(handle, ctypes.byref(exit_code)):
                 return True
@@ -124,6 +132,13 @@ class SlotPool:
 
     def _cleanup_stale(self, path: Path) -> None:
         pid = self._read_pid(path)
+        if not pid:
+            # The file exists briefly before the creating process writes its PID.
+            try:
+                if time.time() - path.stat().st_mtime < 30:
+                    return
+            except FileNotFoundError:
+                return
         if pid_alive(pid):
             return
         try:
@@ -133,7 +148,7 @@ class SlotPool:
         except OSError:
             pass
 
-    def _try_acquire(self, action: str) -> Path | None:
+    def _try_acquire(self, action: str, token: str = "") -> Path | None:
         flags = os.O_CREAT | os.O_EXCL | os.O_WRONLY
         safe_action = str(action or "").replace("\r", " ").replace("\n", " ").strip()
         for index in range(self.limit()):
@@ -147,7 +162,7 @@ class SlotPool:
                 except FileExistsError:
                     continue
             with os.fdopen(fd, "w", encoding="utf-8") as handle:
-                handle.write(f"{os.getpid()}\n{time.time():.3f}\nslot={self.name}\naction={safe_action}\n")
+                handle.write(f"{os.getpid()}\n{time.time():.3f}\nslot={self.name}\naction={safe_action}\ntoken={token}\n")
             return path
         return None
 
@@ -155,9 +170,10 @@ class SlotPool:
     def acquire(self, *, action: str = "", timeout_seconds: float | None = None) -> Iterator[None]:
         timeout = _timeout_value() if timeout_seconds is None else timeout_seconds
         started = time.monotonic()
+        token = secrets.token_hex(16)
         path: Path | None = None
         while path is None:
-            path = self._try_acquire(action)
+            path = self._try_acquire(action, token)
             if path is None:
                 if timeout is not None and time.monotonic() - started >= timeout:
                     raise TimeoutError(f"Timed out waiting for {self.name} slot while {action or 'working'}")
@@ -166,7 +182,8 @@ class SlotPool:
             yield
         finally:
             try:
-                path.unlink()
+                if f"token={token}\n" in path.read_text(encoding="utf-8"):
+                    path.unlink()
             except FileNotFoundError:
                 pass
             except OSError:

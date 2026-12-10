@@ -35,7 +35,7 @@ from app.config import (
     reusable_pronunciation_dictionary_path,
 )
 from app import project_manager as projects
-from app.concurrency import external_api_slot, ffmpeg_slot, pid_alive
+from app.concurrency import SlotPool, external_api_slot, ffmpeg_slot, pid_alive
 from app.scrapers.base import BookSearchResult, Novel, NovelChapter
 from app.scrapers.kakuyomu import KakuyomuScraper
 from app.scrapers.legado import LegadoStaticScraper
@@ -57,7 +57,7 @@ from app.stages.stage6_compose import (
 from app.stages.stage_pacing import ImagePlan, plan_images
 from app.backends.image import ImageBackend
 from app.backends.llm import LLMBackend
-from app.backends.tts import TTSBackend, _audio_duration
+from app.backends.tts import AudioProbeTimeout, TTSBackend, _audio_duration
 from app.character_analysis import (
     DEFAULT_CHARACTER_ANALYSIS_PROMPT,
     analyze_characters,
@@ -1414,7 +1414,19 @@ def complete_longform_batch_member_for_job(job_id: str) -> None:
         projects.complete_longform_member(project_id, batch_id, job_id)
 
 
+_QUEUE_DISPATCH_SLOT = SlotPool("queue_dispatch", "queue_dispatch_limit", default=1, hard_cap=1)
+
+
 def start_next_queued_job(*, exclude_job_id: str | None = None, on_log: LogFn = _noop) -> tuple[str, int] | None:
+    """Serialize GUI and worker dispatchers before checking free capacity."""
+    try:
+        with _QUEUE_DISPATCH_SLOT.acquire(action="queue dispatch", timeout_seconds=2):
+            return _start_next_queued_job_locked(exclude_job_id=exclude_job_id, on_log=on_log)
+    except TimeoutError:
+        return None
+
+
+def _start_next_queued_job_locked(*, exclude_job_id: str | None = None, on_log: LogFn = _noop) -> tuple[str, int] | None:
     """Start the next waiting job when worker capacity is available."""
     max_jobs = max(1, int(config.get("max_concurrent_jobs", 2)))
     if count_running_workers() >= max_jobs:
@@ -3800,10 +3812,14 @@ def _synth_tts_segment(tts: TTSBackend, text: str, out_path: Path, segment_timeo
     return tts.synth(text, out_path)
 
 
+class AudioValidationInfrastructureError(RuntimeError):
+    """The validator failed; the cached audio is not known to be invalid."""
+
+
 def _audio_waveform_stats(path: Path, duration: float) -> dict:
     timeout = max(30.0, min(180.0, float(duration or 0) + 30.0))
     try:
-        with ffmpeg_slot(action="tts waveform check"):
+        with ffmpeg_slot(action="tts waveform check", timeout_seconds=180):
             proc = subprocess.run(
                 [
                     ffmpeg_path(),
@@ -3825,10 +3841,10 @@ def _audio_waveform_stats(path: Path, duration: float) -> dict:
                 timeout=timeout,
             )
     except Exception as exc:
-        raise RuntimeError(f"waveform probe failed: {exc}") from exc
+        raise AudioValidationInfrastructureError(f"waveform probe failed: {exc}") from exc
     if proc.returncode != 0:
         detail = (proc.stderr or "").strip().splitlines()[-1:] or [f"ffmpeg exit {proc.returncode}"]
-        raise RuntimeError(f"waveform probe failed: {detail[0]}")
+        raise AudioValidationInfrastructureError(f"waveform probe failed: {detail[0]}")
 
     stderr = proc.stderr or ""
     rms_values: list[float] = []
@@ -4437,6 +4453,8 @@ def _stage_tts_manifest_impl(
             try:
                 d, waveform = _validate_tts_audio(out)
                 set_manifest(_ready_tts_entry(i, seg, out, d, expected, waveform=waveform))
+            except (TimeoutError, AudioValidationInfrastructureError):
+                raise
             except Exception as exc:
                 out.unlink(missing_ok=True)
                 set_manifest(
@@ -4458,6 +4476,8 @@ def _stage_tts_manifest_impl(
             try:
                 d, waveform = _validate_tts_audio(out)
                 set_manifest(_ready_tts_entry(i, seg, out, d, expected, waveform=waveform))
+            except (TimeoutError, AudioValidationInfrastructureError):
+                raise
             except Exception as exc:
                 out.unlink(missing_ok=True)
                 set_manifest(
@@ -4513,6 +4533,9 @@ def _stage_tts_manifest_impl(
                         break
                     finally:
                         clear_running(i)
+                except (AudioProbeTimeout, AudioValidationInfrastructureError):
+                    tmp.unlink(missing_ok=True)
+                    raise
                 except Exception as exc:
                     tmp.unlink(missing_ok=True)
                     set_manifest(
