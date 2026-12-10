@@ -254,6 +254,17 @@ def apply_update(zip_path: Path, target: Path, version: str, wait: float, *, sta
         time.sleep(wait)
     zip_path = zip_path.resolve()
     target = target.resolve()
+    shortcut_target = target
+    if os.name == "nt":
+        # Use Win32 extended paths for deep installation / transaction trees.
+        def extended(path: Path) -> Path:
+            value = str(path)
+            if value.startswith("\\\\?\\"):
+                return path
+            if value.startswith("\\\\"):
+                return Path("\\\\?\\UNC\\" + value[2:])
+            return Path("\\\\?\\" + value)
+        zip_path, target = extended(zip_path), extended(target)
     timestamp = time.strftime("%Y%m%d_%H%M%S")
     updates_dir = target / "data" / "updates"
     extract_dir = updates_dir / f"apply_extract_{version}_{timestamp}"
@@ -313,7 +324,7 @@ def apply_update(zip_path: Path, target: Path, version: str, wait: float, *, sta
             platform = current_platform()
             verify_platform_entrypoint(target, platform)
             if platform == "windows":
-                ensure_windows_desktop_shortcut(target)
+                ensure_windows_desktop_shortcut(shortcut_target)
             state["phase"] = "finalize"
             # Journal the marker as well: a crash between writing it and
             # committing the transaction must not advertise a rolled-back version.

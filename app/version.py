@@ -1,3 +1,3 @@
 """Application version used by the update system."""
 
-VERSION = "1.0.43"
+VERSION = "1.0.44"

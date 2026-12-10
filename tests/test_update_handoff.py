@@ -142,3 +142,12 @@ def test_child_records_failure_phase_and_traceback(tmp_path, monkeypatch):
     assert result["exception_type"] == "FileNotFoundError"
     assert "Traceback" in result["traceback"]
     assert Path(result["log_path"]).is_file()
+
+
+@pytest.mark.skipif(os.name != "nt", reason="Windows extended paths")
+def test_update_supports_deep_windows_installation(tmp_path, monkeypatch):
+    target = _make_install(tmp_path / ("deep_" * 12) / "installed")
+    archive = _make_zip(tmp_path)
+    monkeypatch.setattr(apply_update, "ensure_windows_desktop_shortcut", lambda root: None)
+    apply_update.apply_update(archive, target, "1.2.0", 0)
+    assert (target / "app/gui.py").read_text(encoding="utf-8") == "NEW_GUI = True\n"
