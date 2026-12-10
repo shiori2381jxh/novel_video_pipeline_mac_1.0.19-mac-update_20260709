@@ -65,7 +65,7 @@ class UpdateTab:
                 info = check_for_update(self.config)
                 self.frame.after(0, lambda: self.check_done(info))
             except Exception as exc:
-                self.frame.after(0, lambda: self._fail(str(exc)))
+                self.frame.after(0, lambda message=str(exc): self._fail(message))
 
         threading.Thread(target=worker, daemon=True).start()
 
@@ -98,7 +98,7 @@ class UpdateTab:
                 zip_path = download_update(self._info, progress=on_progress)
                 self.frame.after(0, lambda: self._download_done(zip_path))
             except Exception as exc:
-                self.frame.after(0, lambda: self._fail(str(exc)))
+                self.frame.after(0, lambda message=str(exc): self._fail(message))
 
         threading.Thread(target=worker, daemon=True).start()
 
@@ -109,13 +109,22 @@ class UpdateTab:
         self._status.config(text=f"已下载: {zip_path.name}", foreground="green")
         if not messagebox.askyesno("应用更新", "更新包已下载完成。现在应用更新并关闭软件？\n\n用户配置、任务和浏览器登录态会保留。"):
             return
-        try:
-            from .updater import launch_update
+        self._busy(True, "正在确认更新程序已启动...")
 
-            launch_update(zip_path, self._info.version)
-            self.frame.winfo_toplevel().destroy()
-        except Exception as exc:
-            self._fail(str(exc))
+        def worker() -> None:
+            try:
+                from .updater import launch_update
+
+                launch_update(zip_path, self._info.version)
+                self.frame.after(0, lambda: self.frame.winfo_toplevel().destroy())
+            except Exception as exc:
+                self.frame.after(0, lambda message=str(exc): self._launch_failed(message))
+
+        threading.Thread(target=worker, daemon=True).start()
+
+    def _launch_failed(self, message: str) -> None:
+        self._fail(message)
+        messagebox.showerror("更新启动失败", message)
 
     def _busy(self, busy: bool, text: str = "") -> None:
         self._check_btn.config(state=tk.DISABLED if busy else tk.NORMAL)

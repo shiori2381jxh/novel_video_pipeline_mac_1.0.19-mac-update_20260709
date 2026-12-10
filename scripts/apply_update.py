@@ -10,9 +10,13 @@ import shutil
 import stat
 import sys
 import time
+import traceback
 import zipfile
 from pathlib import Path
 
+# Also support the historical direct-script entry point used by older installs.
+if __package__ in (None, ""):
+    sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
 from app.update_platform import ensure_windows_desktop_shortcut, verify_platform_entrypoint
 
 
@@ -244,7 +248,8 @@ def write_update_marker(target: Path, version: str, backup_dir: Path) -> None:
     )
 
 
-def apply_update(zip_path: Path, target: Path, version: str, wait: float) -> Path:
+def apply_update(zip_path: Path, target: Path, version: str, wait: float, *, state: dict | None = None) -> Path:
+    state = state if state is not None else {}
     if wait > 0:
         time.sleep(wait)
     zip_path = zip_path.resolve()
@@ -253,18 +258,21 @@ def apply_update(zip_path: Path, target: Path, version: str, wait: float) -> Pat
     updates_dir = target / "data" / "updates"
     extract_dir = updates_dir / f"apply_extract_{version}_{timestamp}"
     log_path = updates_dir / f"apply_update_{version}_{timestamp}.log"
+    state.update(phase="prepare", log_path=str(log_path))
     updates_dir.mkdir(parents=True, exist_ok=True)
 
     with log_path.open("a", encoding="utf-8") as handle:
         log(handle, f"Applying update {version}")
         log(handle, f"Zip: {zip_path}")
         log(handle, f"Target: {target}")
+        state["phase"] = "recover"
         recover_interrupted_transactions(target, handle)
         if not (target / "app" / "gui.py").exists():
             raise RuntimeError(f"Target does not look like the app root: {target}")
         if extract_dir.exists():
             shutil.rmtree(extract_dir)
         extract_dir.mkdir(parents=True, exist_ok=True)
+        state["phase"] = "extract_and_validate"
         safe_extract(zip_path, extract_dir)
         payload, manifest = load_and_validate_payload(extract_dir)
         log(handle, f"Payload: {payload}")
@@ -276,7 +284,9 @@ def apply_update(zip_path: Path, target: Path, version: str, wait: float) -> Pat
         venv_config = target / ".venv" / "pyvenv.cfg"
         venv_digest = file_sha256(venv_config) if venv_config.is_file() else ""
         write_journal(journal_path, status="in_progress", entries=journal)
+        marker = updates_dir / "last_update.json"
         try:
+            state["phase"] = "replace_files"
             for relative in manifest["managed"]:
                 if is_protected_relative_path(relative):
                     continue
@@ -291,6 +301,7 @@ def apply_update(zip_path: Path, target: Path, version: str, wait: float) -> Pat
                 if entry["had_original"]:
                     replace_path(dst, old_path)
                 replace_path(staged_path, dst)
+            state["phase"] = "verify_installation"
             for relative, expected in manifest["managed"].items():
                 if is_protected_relative_path(relative):
                     continue
@@ -303,6 +314,15 @@ def apply_update(zip_path: Path, target: Path, version: str, wait: float) -> Pat
             verify_platform_entrypoint(target, platform)
             if platform == "windows":
                 ensure_windows_desktop_shortcut(target)
+            state["phase"] = "finalize"
+            # Journal the marker as well: a crash between writing it and
+            # committing the transaction must not advertise a rolled-back version.
+            marker_relative = "data/updates/last_update.json"
+            marker_existed = marker.is_file()
+            if marker_existed:
+                copy_file(marker, rollback / marker_relative)
+            journal.append({"relative": marker_relative, "had_original": marker_existed})
+            write_journal(journal_path, status="in_progress", entries=journal)
             write_update_marker(target, version, rollback)
             write_journal(journal_path, status="complete", entries=journal)
             log(handle, "Update complete. User data was preserved.")
@@ -313,16 +333,86 @@ def apply_update(zip_path: Path, target: Path, version: str, wait: float) -> Pat
     return log_path
 
 
+def write_status(path: Path, data: dict) -> None:
+    path.parent.mkdir(parents=True, exist_ok=True)
+    temporary = path.with_suffix(".tmp")
+    temporary.write_text(json.dumps(data, ensure_ascii=False, indent=2), encoding="utf-8")
+    os.replace(temporary, path)
+
+
+def wait_for_parent(pid: int, cancel_file: Path | None, timeout: float = 600) -> None:
+    """Wait for the actual GUI process, checking cancellation while it exits."""
+    if not pid:
+        return
+    deadline = time.monotonic() + timeout
+    if os.name == "nt":
+        import ctypes
+        from ctypes import wintypes
+        kernel = ctypes.WinDLL("kernel32", use_last_error=True)
+        kernel.OpenProcess.argtypes = [wintypes.DWORD, wintypes.BOOL, wintypes.DWORD]
+        kernel.OpenProcess.restype = wintypes.HANDLE
+        kernel.WaitForSingleObject.argtypes = [wintypes.HANDLE, wintypes.DWORD]
+        kernel.WaitForSingleObject.restype = wintypes.DWORD
+        kernel.CloseHandle.argtypes = [wintypes.HANDLE]
+        handle = kernel.OpenProcess(0x00100000, False, pid)
+        if not handle:
+            if ctypes.get_last_error() == 87:  # PID no longer exists
+                return
+            raise ctypes.WinError(ctypes.get_last_error())
+        try:
+            while True:
+                if cancel_file and cancel_file.exists():
+                    raise RuntimeError("Update launch was cancelled")
+                result = kernel.WaitForSingleObject(handle, 200)
+                if result == 0:
+                    return
+                if result != 0x102:
+                    raise ctypes.WinError(ctypes.get_last_error())
+                if time.monotonic() >= deadline:
+                    raise TimeoutError("Timed out waiting for GUI process to exit")
+        finally:
+            kernel.CloseHandle(handle)
+    else:
+        while True:
+            if cancel_file and cancel_file.exists():
+                raise RuntimeError("Update launch was cancelled")
+            try:
+                os.kill(pid, 0)
+            except ProcessLookupError:
+                return
+            if time.monotonic() >= deadline:
+                raise TimeoutError("Timed out waiting for GUI process to exit")
+            time.sleep(0.2)
+
+
 def main() -> int:
     parser = argparse.ArgumentParser(description="Apply Novel Video Pipeline update package.")
     parser.add_argument("--zip", required=True, help="Downloaded update zip path")
     parser.add_argument("--target", required=True, help="Existing app root to update")
     parser.add_argument("--version", default="", help="Update version")
-    parser.add_argument("--wait", type=float, default=2.0, help="Seconds to wait before applying")
+    parser.add_argument("--wait", type=float, default=0, help="Optional additional delay")
+    parser.add_argument("--parent-pid", type=int, default=0)
+    parser.add_argument("--status-file")
+    parser.add_argument("--cancel-file")
     args = parser.parse_args()
+    version = args.version or "unknown"
+    status_path = Path(args.status_file) if args.status_file else Path(args.target) / "data" / "updates" / f"apply_status_{version}_{time.strftime('%Y%m%d_%H%M%S')}_{os.getpid()}.json"
+    cancel_file = Path(args.cancel_file) if args.cancel_file else None
+    state = {"status": "started", "version": version, "pid": os.getpid(), "phase": "waiting_for_parent", "started_at": time.strftime("%Y-%m-%d %H:%M:%S")}
     try:
-        log_path = apply_update(Path(args.zip), Path(args.target), args.version or "unknown", args.wait)
+        write_status(status_path, state)
+        wait_for_parent(args.parent_pid, cancel_file)
+        if cancel_file and cancel_file.exists():
+            raise RuntimeError("Update launch was cancelled")
+        log_path = apply_update(Path(args.zip), Path(args.target), version, args.wait, state=state)
+        state.update(status="success", phase="complete", log_path=str(log_path), completed_at=time.strftime("%Y-%m-%d %H:%M:%S"))
+        write_status(status_path, state)
     except Exception as exc:
+        state.update(status="failure", error=str(exc), exception_type=type(exc).__name__, traceback=traceback.format_exc(), completed_at=time.strftime("%Y-%m-%d %H:%M:%S"))
+        try:
+            write_status(status_path, state)
+        except Exception:
+            traceback.print_exc()
         print(f"[ERROR] {exc}", file=sys.stderr)
         return 1
     print(f"Update log: {log_path}")
