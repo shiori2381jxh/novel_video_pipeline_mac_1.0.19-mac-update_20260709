@@ -131,7 +131,15 @@ class SlotPool:
             return 0
 
     def _cleanup_stale(self, path: Path) -> None:
-        pid = self._read_pid(path)
+        try:
+            content = path.read_text(encoding="utf-8", errors="ignore").strip()
+        except OSError:
+            # Inaccessible is not evidence that the owner is dead.
+            return
+        try:
+            pid = int(content.splitlines()[0]) if content else 0
+        except (ValueError, IndexError):
+            pid = 0
         if not pid:
             # The file exists briefly before the creating process writes its PID.
             try:
@@ -155,11 +163,15 @@ class SlotPool:
             path = self._lock_path(index)
             try:
                 fd = os.open(path, flags)
+            except PermissionError:
+                # Windows can report access denied while a peer is deleting
+                # this slot. Treat it as busy and retry under the deadline.
+                continue
             except FileExistsError:
                 self._cleanup_stale(path)
                 try:
                     fd = os.open(path, flags)
-                except FileExistsError:
+                except (FileExistsError, PermissionError):
                     continue
             with os.fdopen(fd, "w", encoding="utf-8") as handle:
                 handle.write(f"{os.getpid()}\n{time.time():.3f}\nslot={self.name}\naction={safe_action}\ntoken={token}\n")
@@ -181,13 +193,21 @@ class SlotPool:
         try:
             yield
         finally:
-            try:
-                if f"token={token}\n" in path.read_text(encoding="utf-8"):
+            # On Windows another thread inspecting the lock can briefly deny
+            # deletion. A one-shot unlink silently leaves an orphan owned by a
+            # still-live process, so every later waiter would block indefinitely.
+            for attempt in range(40):
+                try:
+                    if f"token={token}\n" not in path.read_text(encoding="utf-8"):
+                        break
                     path.unlink()
-            except FileNotFoundError:
-                pass
-            except OSError:
-                pass
+                    break
+                except FileNotFoundError:
+                    break
+                except OSError:
+                    if attempt == 39:
+                        raise
+                    time.sleep(0.05)
 
     def owners(self) -> dict[int, str]:
         owners: dict[int, str] = {}

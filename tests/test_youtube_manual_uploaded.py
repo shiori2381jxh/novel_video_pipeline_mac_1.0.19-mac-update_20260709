@@ -91,7 +91,7 @@ def test_youtube_queue_status_prefers_waiting_over_stale_upload_error(monkeypatc
 
     assert app._youtube_queue_status(
         "story", {"publish_schedule_state": "queued", "upload_error": "old error"},
-    ) == "排队等待"
+    ) == "预约队列中"
 
 
 def test_youtube_queue_status_shows_actual_submit_failure(monkeypatch, tmp_path):
@@ -226,7 +226,7 @@ def test_short_queue_status_shows_its_pending_youtube_schedule(monkeypatch, tmp_
     app = object.__new__(gui.PipelineGUI)
     monkeypatch.setattr(gui.pr, "job_dir_for", lambda _job_id: tmp_path / "job")
 
-    assert app._short_queue_status("story", {"short_schedule_state": "queued"}) == "Short 排队等待"
+    assert app._short_queue_status("story", {"short_schedule_state": "queued"}) == "Short 预约队列中"
 
 
 def test_stop_uploads_pauses_a_youtube_schedule_submitter_without_a_browser_handle(monkeypatch):

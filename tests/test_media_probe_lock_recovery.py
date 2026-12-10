@@ -34,6 +34,28 @@ def test_releasing_slot_does_not_remove_replacement(monkeypatch, tmp_path):
     assert lock.exists()
 
 
+def test_release_retries_windows_sharing_violation(monkeypatch, tmp_path):
+    from pathlib import Path
+
+    monkeypatch.setattr(concurrency, "LOCK_DIR", tmp_path)
+    pool = concurrency.SlotPool("probe", "unused", 1, 1)
+    monkeypatch.setattr(pool, "limit", lambda: 1)
+    original = Path.unlink
+    failures = []
+
+    def transient(path, *args, **kwargs):
+        if path.name == "probe_0.lock" and not failures:
+            failures.append(True)
+            raise PermissionError("file is temporarily in use")
+        return original(path, *args, **kwargs)
+
+    monkeypatch.setattr(Path, "unlink", transient)
+    with pool.acquire():
+        pass
+    assert failures
+    assert not (tmp_path / "probe_0.lock").exists()
+
+
 def test_audio_probe_slot_timeout_is_not_treated_as_bad_audio(monkeypatch, tmp_path):
     from contextlib import contextmanager
 

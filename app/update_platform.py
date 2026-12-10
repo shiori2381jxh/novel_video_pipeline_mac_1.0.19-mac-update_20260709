@@ -3,7 +3,9 @@ from __future__ import annotations
 
 import base64
 import os
+import shutil
 import subprocess
+import tempfile
 from pathlib import Path
 from typing import Callable, Sequence
 
@@ -26,6 +28,22 @@ def ensure_windows_desktop_shortcut(
         raise RuntimeError(f"Windows launcher is missing: {launcher}")
     command_shell = Path(os.environ.get("COMSPEC") or r"C:\Windows\System32\cmd.exe")
 
+    if runner is None:
+        # WScript.Shell.Save can use the legacy system code page for the
+        # shortcut's own path. Write it in the system temporary directory,
+        # then let Python copy it to a Unicode desktop path.
+        with tempfile.TemporaryDirectory(prefix="novel-shortcut-") as temporary:
+            staged_shortcut = ensure_windows_desktop_shortcut(
+                app_root, Path(temporary), runner=lambda command: subprocess.run(command, check=True)
+            )
+            staged_destination = desktop / f".{shortcut.name}.{os.getpid()}.tmp"
+            try:
+                shutil.copyfile(staged_shortcut, staged_destination)
+                os.replace(staged_destination, shortcut)
+            finally:
+                staged_destination.unlink(missing_ok=True)
+        return shortcut
+
     def powershell_literal(path: Path) -> str:
         return str(path).replace("'", "''")
 
@@ -39,10 +57,7 @@ def ensure_windows_desktop_shortcut(
     )
     encoded_script = base64.b64encode(script.encode("utf-16le")).decode("ascii")
     command = ["powershell", "-NoProfile", "-EncodedCommand", encoded_script]
-    if runner is not None:
-        runner(command)
-    else:
-        subprocess.run(command, check=True)
+    runner(command)
     return shortcut
 
 
